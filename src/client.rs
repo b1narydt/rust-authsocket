@@ -243,12 +243,13 @@ impl SocketIOTransport {
 
 #[async_trait]
 impl Transport for SocketIOTransport {
-    /// Serialize `message` as JSON and emit it on the `authMessage` event.
+    /// Serialize `message` as JSON and emit it on the `authMessage` event
+    /// ([`auth_message_payload`]).
     async fn send(&self, message: AuthMessage) -> Result<(), AuthError> {
-        let json = serde_json::to_value(&message)
+        let payload = auth_message_payload(&message)
             .map_err(|e| AuthError::SerializationError(e.to_string()))?;
         self.client
-            .emit(AUTH_MESSAGE_EVENT, json)
+            .emit(AUTH_MESSAGE_EVENT, payload)
             .await
             .map_err(|e| AuthError::TransportError(e.to_string()))
     }
@@ -285,14 +286,36 @@ fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// The `authMessage` payload for one signed frame: the `AuthMessage`
+/// serialized straight to JSON text, which `rust_socketio` puts into the
+/// Socket.IO packet as it is (`Payload::String`).
+///
+/// Converting it to a `serde_json::Value` first (`Payload::Text`, the only
+/// other text payload `rust_socketio` takes) held every payload byte as a
+/// `Value::Number` (~32 bytes each), so one large frame briefly needed ~30x
+/// its size; `server_io::emit_frame` stopped doing the same on the server
+/// side. The JSON is the same document either way; only key order differs:
+/// a `Value` sorts keys, direct serialization keeps the SDK's declaration and
+/// `IndexMap` order, which is the order the certificate pair is signed in
+/// (see `emit_frame`), so the wire now carries exactly the signed bytes.
+///
+/// `Payload::String` is deprecated upstream in favour of `Payload::Text`,
+/// but it is the variant that carries JSON text without parsing it into a
+/// `Value`: `rust_socketio` 0.6 checks the text is JSON (`IgnoredAny`, no
+/// allocation) and embeds it verbatim as the event's argument.
+#[allow(deprecated)]
+fn auth_message_payload(message: &AuthMessage) -> Result<Payload, serde_json::Error> {
+    serde_json::to_string(message).map(Payload::String)
+}
+
 /// Serialize a signed `AuthMessage` and emit it as `authMessage` — the same
-/// wire framing `SocketIOTransport::send` uses. Emitting directly (rather than
-/// through the Peer's transport) lets the send path run concurrently with the
-/// SDK-owned background receiver.
+/// wire framing `SocketIOTransport::send` uses ([`auth_message_payload`]).
+/// Emitting directly (rather than through the Peer's transport) lets the
+/// send path run concurrently with the SDK-owned background receiver.
 async fn emit_auth_message(client: &SocketClient, message: &AuthMessage) -> Result<(), String> {
-    let json = serde_json::to_value(message).map_err(|e| e.to_string())?;
+    let payload = auth_message_payload(message).map_err(|e| e.to_string())?;
     client
-        .emit(AUTH_MESSAGE_EVENT, json)
+        .emit(AUTH_MESSAGE_EVENT, payload)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1172,5 +1195,92 @@ mod tests {
         );
         assert!(parse_auth_message_from_payload(&Payload::Text(vec![])).is_none());
         assert!(parse_auth_message_from_payload(&Payload::from(b"bin".to_vec())).is_none());
+    }
+
+    /// The Socket.IO event text `rust_socketio` 0.6 sends for `payload` on
+    /// `authMessage` (`Packet::new_from_payload`, which is crate-private):
+    /// `Text` values are joined into a `Value` array behind the event name;
+    /// JSON `String` text is embedded verbatim as the one argument.
+    #[allow(deprecated)]
+    fn wire_text(payload: Payload) -> String {
+        match payload {
+            Payload::Text(values) => {
+                let mut event = vec![Value::String(AUTH_MESSAGE_EVENT.into())];
+                event.extend(values);
+                Value::Array(event).to_string()
+            }
+            Payload::String(json) => {
+                assert!(serde_json::from_str::<serde::de::IgnoredAny>(&json).is_ok());
+                format!("[\"{AUTH_MESSAGE_EVENT}\",{json}]")
+            }
+            Payload::Binary(_) => panic!("an authMessage is never a binary attachment"),
+        }
+    }
+
+    /// What the client emitted before: the frame's `serde_json::Value`.
+    fn value_payload(msg: &AuthMessage) -> Payload {
+        Payload::Text(vec![serde_json::to_value(msg).unwrap()])
+    }
+
+    /// The client hands `rust_socketio` the frame's JSON text, never a
+    /// `serde_json::Value`, and that text is the same JSON document the
+    /// `Value` emit put on the wire, for every frame type (a 1 MiB payload
+    /// included): payload and signature stay JSON number arrays, and the
+    /// frame decodes back to the message it came from.
+    #[test]
+    #[allow(deprecated)]
+    fn a_client_frame_is_the_messages_json_text_not_a_value() {
+        for msg in crate::test_frames::frames() {
+            let payload = auth_message_payload(&msg).unwrap();
+            assert!(
+                matches!(payload, Payload::String(_)),
+                "{:?}: no serde_json::Value",
+                msg.message_type
+            );
+            let direct = wire_text(payload);
+            let via_value = wire_text(value_payload(&msg));
+            assert_eq!(
+                serde_json::from_str::<Value>(&direct).unwrap(),
+                serde_json::from_str::<Value>(&via_value).unwrap(),
+                "{:?}",
+                msg.message_type
+            );
+            let (event, decoded): (String, AuthMessage) = serde_json::from_str(&direct).unwrap();
+            assert_eq!(event, AUTH_MESSAGE_EVENT);
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&msg).unwrap()
+            );
+            assert_eq!(decoded.payload, msg.payload);
+            assert_eq!(decoded.signature, msg.signature);
+        }
+    }
+
+    /// Key order is the one wire difference, as on the server
+    /// (`server_io::emit_frame`): the direct frame keeps the SDK's order, in
+    /// which the certificate pair's `requestedCertificates` /
+    /// `certificates` are signed, so the signed JSON reaches the wire
+    /// verbatim; the sorted `Value` frame did not carry it whenever a signed
+    /// object's keys were out of order.
+    #[test]
+    fn the_clients_signed_certificate_json_reaches_the_wire_verbatim() {
+        for msg in crate::test_frames::frames() {
+            let direct = wire_text(auth_message_payload(&msg).unwrap());
+            let via_value = wire_text(value_payload(&msg));
+            assert!(direct.starts_with(r#"["authMessage",{"version":"0.1","messageType":"#));
+            assert!(!via_value.starts_with(r#"["authMessage",{"version""#));
+            let signed = match msg.message_type {
+                MessageType::CertificateRequest => {
+                    serde_json::to_string(msg.requested_certificates.as_ref().unwrap())
+                }
+                MessageType::CertificateResponse => {
+                    serde_json::to_string(msg.certificates.as_ref().unwrap())
+                }
+                _ => continue,
+            }
+            .unwrap();
+            assert!(direct.contains(&signed), "{:?}", msg.message_type);
+            assert!(!via_value.contains(&signed), "{:?}", msg.message_type);
+        }
     }
 }
