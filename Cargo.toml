@@ -43,6 +43,11 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # client, over loopback (tests/e2e.rs, requires --features server,client).
 axum = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The Socket.IO common parser `socket.emit` encodes with, so a test can read
+# the exact frame text (server_io wire-order tests). Same 0.15 line as
+# socketioxide; already in the graph.
+socketioxide-core = "0.15"
+socketioxide-parser-common = "0.15"
 
 # ATLAS #12: the certificate-less admission path needs the SDK to hand an empty
 # proof batch to a configured authorizer (b1narydt/bsv-rust-sdk#56).

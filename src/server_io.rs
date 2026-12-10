@@ -454,20 +454,25 @@ async fn handle_verified_event<W>(
     }
 }
 
-/// Serialize one signed frame and emit it as `"authMessage"` on `socket`.
-/// Returns `true` on a successful emit.
+/// Emit one signed frame as `"authMessage"` on `socket`. Returns `true` on a
+/// successful emit; a serialization failure is an emit failure.
+///
+/// The `AuthMessage` is serialized straight into the Socket.IO packet text.
+/// Converting it to a `serde_json::Value` first held every payload byte as a
+/// `Value::Number` (~32 bytes each), so one large frame briefly needed ~30x
+/// its size. The JSON is the same document either way; only key order
+/// differs: a `Value` (no `preserve_order`) sorts keys, direct serialization
+/// keeps the SDK's declaration and `IndexMap` order. That order is the one
+/// the SDK signs for `certificateRequest` / `certificateResponse` (their
+/// signatures cover `JSON.stringify` of `requestedCertificates` /
+/// `certificates`, which a TS peer recomputes from the parsed frame), so the
+/// wire now carries exactly the signed bytes. Nothing signs the envelope.
 fn emit_frame(socket: &SocketRef, sid: &str, msg: &AuthMessage) -> bool {
-    match serde_json::to_value(msg) {
-        Ok(json) => match socket.emit(AUTH_MESSAGE_EVENT, &json) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!(sid = %sid, error = %e,
-                    "authsocket: emit failed — signed frame not delivered");
-                false
-            }
-        },
+    match socket.emit(AUTH_MESSAGE_EVENT, msg) {
+        Ok(()) => true,
         Err(e) => {
-            warn!(sid = %sid, error = %e, "authsocket: failed to serialize signed frame");
+            warn!(sid = %sid, error = %e,
+                "authsocket: emit failed — signed frame not delivered");
             false
         }
     }
@@ -564,16 +569,10 @@ where
             }
         };
         let Some(socket) = socket else { continue };
-        let json = match serde_json::to_value(msg) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(sid = %sid, error = %e, "authsocket: failed to serialize signed frame");
-                continue;
-            }
-        };
         // Count only successful emits — a full send buffer / mid-teardown
-        // socket must not be reported as delivered.
-        match socket.emit(AUTH_MESSAGE_EVENT, &json) {
+        // socket must not be reported as delivered. Serialized directly, as
+        // `emit_frame` explains.
+        match socket.emit(AUTH_MESSAGE_EVENT, msg) {
             Ok(()) => delivered += 1,
             Err(e) => warn!(sid = %sid, room = %room_id, error = %e,
                 "authsocket: room emit failed — recipient misses this live push"),
@@ -678,5 +677,175 @@ mod tests {
             .await
             .expect("pump must exit after connection removal")
             .expect("pump task must not panic");
+    }
+
+    /// What `socket.emit(AUTH_MESSAGE_EVENT, data)` writes for `data`:
+    /// socketioxide's common-parser event text. Panics on binary attachments,
+    /// which neither emit path may produce.
+    fn wire_text<T: serde::Serialize + ?Sized>(data: &T) -> String {
+        use socketioxide_core::parser::Parse;
+        match socketioxide_parser_common::CommonParser
+            .encode_value(data, Some(AUTH_MESSAGE_EVENT))
+            .expect("encode")
+        {
+            socketioxide_core::Value::Str(text, None) => text.as_str().to_owned(),
+            other => panic!("expected one text frame and no attachments, got {other:?}"),
+        }
+    }
+
+    fn key_hex(n: u8) -> String {
+        PrivateKey::from_hex(&format!("{n:064x}"))
+            .expect("test key")
+            .to_public_key()
+            .to_der_hex()
+    }
+
+    /// Two certificate types, deliberately not in key order: a `Value`
+    /// reorders them, the SDK's `IndexMap` keeps them. Parsed from text,
+    /// since a `json!` literal is itself a sorted `Value`.
+    fn requested() -> bsv::auth::types::RequestedCertificateSet {
+        serde_json::from_str(&format!(
+            r#"{{"certifiers":["{}"],"types":{{
+            "zGlvZ3JhcGh5LXR5cGUtYmFzZTY0LXBsYWNlaG9sZGVyPQ==":["name","email"],
+            "YWNjb3VudC1kZXRhaWxzLXR5cGUtcGxhY2Vob2xkZXI9":["subject"]}}}}"#,
+            key_hex(3)
+        ))
+        .expect("requested certificate set")
+    }
+
+    /// A verifiable certificate in the SDK's (and TS's) field order, with
+    /// fields and keyring not in key order.
+    fn certificates() -> Vec<VerifiableCertificate> {
+        serde_json::from_str(&format!(
+            r#"[{{"type":"{}","serialNumber":"{}","subject":"{}","certifier":"{}",
+            "revocationOutpoint":"{}.0","fields":{{"name":"bmFtZQ==","email":"ZW1haWw="}},
+            "signature":"3044022001","keyring":{{"name":"a2V5MQ==","email":"a2V5Mg=="}}}}]"#,
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+            key_hex(4),
+            key_hex(3),
+            "ab".repeat(32),
+        ))
+        .expect("verifiable certificates")
+    }
+
+    /// One frame of every message type: the handshake pair, the certificate
+    /// pair, and general messages with a large binary payload and an empty one.
+    fn frames() -> Vec<AuthMessage> {
+        use bsv::auth::types::MessageType;
+        let frame = |message_type| AuthMessage {
+            version: "0.1".into(),
+            message_type,
+            identity_key: key_hex(5),
+            nonce: None,
+            initial_nonce: None,
+            your_nonce: None,
+            certificates: None,
+            requested_certificates: None,
+            payload: None,
+            signature: None,
+        };
+        let large: Vec<u8> = (0..1_048_576u32).map(|i| (i % 256) as u8).collect();
+        vec![
+            AuthMessage {
+                initial_nonce: Some("aW5pdGlhbA==".into()),
+                requested_certificates: Some(requested()),
+                ..frame(MessageType::InitialRequest)
+            },
+            AuthMessage {
+                initial_nonce: Some("aW5pdGlhbA==".into()),
+                your_nonce: Some("eW91cnM=".into()),
+                certificates: Some(certificates()),
+                requested_certificates: Some(requested()),
+                signature: Some(vec![0x30, 0x44, 0x02, 0x20, 0xff]),
+                ..frame(MessageType::InitialResponse)
+            },
+            AuthMessage {
+                nonce: Some("bm9uY2U=".into()),
+                your_nonce: Some("eW91cnM=".into()),
+                requested_certificates: Some(requested()),
+                signature: Some(vec![1, 2, 3]),
+                ..frame(MessageType::CertificateRequest)
+            },
+            AuthMessage {
+                nonce: Some("bm9uY2U=".into()),
+                your_nonce: Some("eW91cnM=".into()),
+                certificates: Some(certificates()),
+                signature: Some(vec![4, 5, 6]),
+                ..frame(MessageType::CertificateResponse)
+            },
+            AuthMessage {
+                nonce: Some("bm9uY2U=".into()),
+                your_nonce: Some("eW91cnM=".into()),
+                payload: Some(large),
+                signature: Some((0..=255).collect()),
+                ..frame(MessageType::General)
+            },
+            AuthMessage {
+                nonce: Some("bm9uY2U=".into()),
+                your_nonce: Some("eW91cnM=".into()),
+                payload: Some(Vec::new()),
+                signature: Some(vec![7]),
+                ..frame(MessageType::General)
+            },
+        ]
+    }
+
+    /// Emitting the `AuthMessage` itself puts the same JSON document on the
+    /// wire as emitting its `serde_json::Value` did: every frame type parses
+    /// to an identical `Value`, payload and signature stay JSON number arrays
+    /// (no Socket.IO binary attachment), and the frame decodes back to the
+    /// message it came from. Only key order differs (the next test).
+    #[test]
+    fn a_direct_emit_is_the_same_json_as_the_value_emit() {
+        for msg in frames() {
+            let direct = wire_text(&msg);
+            let via_value = wire_text(&serde_json::to_value(&msg).unwrap());
+            assert_eq!(
+                serde_json::from_str::<Value>(&direct).unwrap(),
+                serde_json::from_str::<Value>(&via_value).unwrap(),
+                "{:?}",
+                msg.message_type
+            );
+            let (event, decoded): (String, AuthMessage) = serde_json::from_str(&direct).unwrap();
+            assert_eq!(event, AUTH_MESSAGE_EVENT);
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&msg).unwrap()
+            );
+            assert_eq!(decoded.payload, msg.payload);
+            assert_eq!(decoded.signature, msg.signature);
+        }
+    }
+
+    /// Key order is the one wire difference: a `Value` sorted every object,
+    /// the direct emit keeps declaration and `IndexMap` order. For the
+    /// certificate pair that is the order signed: the SDK signs
+    /// `serde_json::to_vec` of `requestedCertificates` / `certificates`
+    /// (`Peer`, TS `JSON.stringify`), and a TS peer verifies
+    /// `JSON.stringify` of the field it parsed, which keeps wire order. The
+    /// direct frame carries the signed bytes verbatim; the sorted one did not
+    /// whenever a signed object's keys were out of order.
+    #[test]
+    fn the_signed_certificate_json_reaches_the_wire_verbatim() {
+        for msg in frames() {
+            let direct = wire_text(&msg);
+            let via_value = wire_text(&serde_json::to_value(&msg).unwrap());
+            // Declaration order leads with `version`; sorted order cannot.
+            assert!(direct.starts_with(r#"["authMessage",{"version":"0.1","messageType":"#));
+            assert!(!via_value.starts_with(r#"["authMessage",{"version""#));
+            let signed = match msg.message_type {
+                bsv::auth::types::MessageType::CertificateRequest => {
+                    serde_json::to_string(msg.requested_certificates.as_ref().unwrap())
+                }
+                bsv::auth::types::MessageType::CertificateResponse => {
+                    serde_json::to_string(msg.certificates.as_ref().unwrap())
+                }
+                _ => continue,
+            }
+            .unwrap();
+            assert!(direct.contains(&signed), "{:?}", msg.message_type);
+            assert!(!via_value.contains(&signed), "{:?}", msg.message_type);
+        }
     }
 }
