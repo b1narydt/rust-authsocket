@@ -42,6 +42,9 @@ pub mod peer_session;
 pub mod transport;
 pub mod wire;
 
+#[cfg(all(test, any(feature = "server", feature = "client")))]
+mod test_frames;
+
 /// The exact bsv-sdk crate version used by authsocket, re-exported so consumers
 /// can name the types appearing in this crate's public API without adding a
 /// potentially divergent direct dependency.
