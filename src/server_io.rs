@@ -62,6 +62,15 @@ pub const RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES: u64 = 5 * 1024 * 1024;
 /// reaper evicts it and releases its [`AuthSocketServer`] slot (M-3).
 pub const DEFAULT_PENDING_CONNECT_TTL: Duration = Duration::from_secs(10);
 
+/// Hard per-keepalive ceiling on room re-assertions when
+/// [`AuthSocketServer::max_rooms_per_connection`] is set to `0` (unlimited),
+/// bounding worst-case single-frame fan-in into `RoomIndex` (`R3-P2-3`).
+pub const MAX_KEEPALIVE_ROOMS_PER_FRAME: usize = 1024;
+
+const ERR_WEBSOCKET_INVALID_ROOM: &str = "ERR_WEBSOCKET_INVALID_ROOM";
+const ERR_WEBSOCKET_ROOM_NOT_OWNED: &str = "ERR_WEBSOCKET_ROOM_NOT_OWNED";
+const ERR_WEBSOCKET_ROOM_LIMIT_EXCEEDED: &str = "ERR_WEBSOCKET_ROOM_LIMIT_EXCEEDED";
+
 type PendingConnections = Arc<Mutex<HashMap<Arc<str>, (ConnectionId, tokio::time::Instant)>>>;
 
 /// Build a [`SocketIoBuilder`] preconfigured with
@@ -680,9 +689,48 @@ async fn dispatch_admitted_events<W>(
 }
 
 /// The own-room rule: a socket may only ever be placed in `{identityKey}` or
-/// `{identityKey}-{messageBox}`.
+/// `{identityKey}-{messageBox}`. Zero-allocation prefix + delimiter check
+/// (`R3-P2-1`).
 fn owns_room(identity: &str, room_id: &str) -> bool {
-    !identity.is_empty() && (room_id == identity || room_id.starts_with(&format!("{identity}-")))
+    !identity.is_empty()
+        && room_id
+            .strip_prefix(identity)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Effective per-keepalive room re-assertion limit (`R3-P2-3`). When
+/// `max_rooms_per_connection` is disabled (`0`), keepalive still bounds each
+/// individual frame to [`MAX_KEEPALIVE_ROOMS_PER_FRAME`].
+fn keepalive_room_iter_limit(max_rooms: usize) -> usize {
+    if max_rooms > 0 {
+        max_rooms
+    } else {
+        MAX_KEEPALIVE_ROOMS_PER_FRAME
+    }
+}
+
+/// Build a signed `joinFailed` / `leaveFailed` payload carrying `roomId`,
+/// `code`, and `reason` for TS `MessageBoxClient` & Rust `AuthSocketClient`
+/// room attribution (`R3-P1-1`, `R3-P2-2`).
+///
+/// Oversized untrusted room identifiers are truncated at a UTF-8 character
+/// boundary `<= MAX_ROOM_ID_BYTES` so arbitrary payloads are never echoed back
+/// verbatim.
+fn room_failure_payload(room_id: &str, code: &str, reason: &str) -> Value {
+    let echoed_room = if room_id.len() <= MAX_ROOM_ID_BYTES {
+        room_id
+    } else {
+        let mut end = MAX_ROOM_ID_BYTES;
+        while !room_id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &room_id[..end]
+    };
+    serde_json::json!({
+        "roomId": echoed_room,
+        "code": code,
+        "reason": reason,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,21 +773,17 @@ async fn handle_verified_event<W>(
             };
             // Presence self-heal: the keepalive carries the rooms the client
             // believes it belongs to; re-assert each membership (same own-room
-            // rule as joinRoom, bounded by `MAX_ROOM_ID_BYTES` and
-            // `max_rooms_per_connection`, P0-3).
+            // rule as joinRoom, bounded by `MAX_ROOM_ID_BYTES`,
+            // `max_rooms_per_connection`, and `MAX_KEEPALIVE_ROOMS_PER_FRAME`).
             if let Some(rooms) = ev.data.get("rooms").and_then(Value::as_array) {
                 let max_rooms = server.max_rooms_per_connection();
-                let room_iter_limit = if max_rooms > 0 {
-                    max_rooms
-                } else {
-                    rooms.len()
-                };
+                let room_iter_limit = keepalive_room_iter_limit(max_rooms);
                 if rooms.len() > room_iter_limit {
                     warn!(
                         sid = %sid,
                         requested = rooms.len(),
                         cap = room_iter_limit,
-                        "authsocket: keepalive rooms array exceeds per-connection cap; truncating"
+                        "authsocket: keepalive rooms array exceeds per-frame cap; truncating"
                     );
                 }
                 for room_id in rooms.iter().take(room_iter_limit).filter_map(Value::as_str) {
@@ -776,7 +820,7 @@ async fn handle_verified_event<W>(
             debug!(sid = %sid, "authsocket: signed authenticationSuccess sent");
         }
         "joinRoom" => {
-            let room_id = ev.data.as_str().unwrap_or("").to_string();
+            let room_id = ev.data.as_str().unwrap_or("");
             if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
                 warn!(
                     sid = %sid,
@@ -790,7 +834,11 @@ async fn handle_verified_event<W>(
                         server,
                         connection_id,
                         "joinFailed",
-                        &serde_json::json!({ "reason": "Invalid room ID" }),
+                        &room_failure_payload(
+                            room_id,
+                            ERR_WEBSOCKET_INVALID_ROOM,
+                            "Invalid room ID",
+                        ),
                     )
                     .await;
                 }
@@ -798,7 +846,7 @@ async fn handle_verified_event<W>(
             }
             let admitted = server
                 .identity_key_for(connection_id)
-                .is_some_and(|key| owns_room(&key, &room_id));
+                .is_some_and(|key| owns_room(&key, room_id));
             if !admitted {
                 warn!(sid = %sid, room = %room_id,
                     "authsocket: joinRoom rejected — identity mismatch");
@@ -808,13 +856,17 @@ async fn handle_verified_event<W>(
                         server,
                         connection_id,
                         "joinFailed",
-                        &serde_json::json!({ "reason": "You may only join your own room" }),
+                        &room_failure_payload(
+                            room_id,
+                            ERR_WEBSOCKET_ROOM_NOT_OWNED,
+                            "You may only join your own room",
+                        ),
                     )
                     .await;
                 }
                 return;
             }
-            match server.try_join_room_for(connection_id, &room_id) {
+            match server.try_join_room_for(connection_id, room_id) {
                 Ok(()) => {}
                 Err(RoomJoinError::InvalidRoomId) => {
                     if options.emit_failure_events {
@@ -823,7 +875,11 @@ async fn handle_verified_event<W>(
                             server,
                             connection_id,
                             "joinFailed",
-                            &serde_json::json!({ "reason": "Invalid room ID" }),
+                            &room_failure_payload(
+                                room_id,
+                                ERR_WEBSOCKET_INVALID_ROOM,
+                                "Invalid room ID",
+                            ),
                         )
                         .await;
                     }
@@ -841,7 +897,11 @@ async fn handle_verified_event<W>(
                             server,
                             connection_id,
                             "joinFailed",
-                            &serde_json::json!({ "reason": "Room limit exceeded" }),
+                            &room_failure_payload(
+                                room_id,
+                                ERR_WEBSOCKET_ROOM_LIMIT_EXCEEDED,
+                                "Room limit exceeded",
+                            ),
                         )
                         .await;
                     }
@@ -860,21 +920,31 @@ async fn handle_verified_event<W>(
             .await;
         }
         "leaveRoom" => {
-            let room_id = ev.data.as_str().unwrap_or("").to_string();
-            if room_id.is_empty() {
+            let room_id = ev.data.as_str().unwrap_or("");
+            if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
+                warn!(
+                    sid = %sid,
+                    len = room_id.len(),
+                    max = MAX_ROOM_ID_BYTES,
+                    "authsocket: leaveRoom with invalid room id"
+                );
                 if options.emit_failure_events {
                     emit_signed_to_socket_for(
                         socket,
                         server,
                         connection_id,
                         "leaveFailed",
-                        &serde_json::json!({ "reason": "Invalid room ID" }),
+                        &room_failure_payload(
+                            room_id,
+                            ERR_WEBSOCKET_INVALID_ROOM,
+                            "Invalid room ID",
+                        ),
                     )
                     .await;
                 }
                 return;
             }
-            if !server.leave_room_for(connection_id, &room_id) {
+            if !server.leave_room_for(connection_id, room_id) {
                 return;
             }
             debug!(sid = %sid, room = %room_id, "authsocket: left room");
@@ -1168,11 +1238,71 @@ mod tests {
         assert!(!owns_room(key, "03deadbeef-inbox"));
         assert!(!owns_room(key, "-mpc_inbox"));
 
+        // Additional zero-alloc boundary cases (shorter, trailing dash, UTF-8,
+        // non-dash punctuation, empty room).
+        assert!(owns_room(key, &format!("{key}-")));
+        assert!(owns_room(key, &format!("{key}-box-🔥")));
+        assert!(!owns_room(key, &format!("{key}_inbox")));
+        assert!(!owns_room(key, &format!("{key}🔥-inbox")));
+        assert!(!owns_room(key, &key[..key.len() - 1]));
+        assert!(!owns_room(key, ""));
+
         // Fail closed with no verified identity: an empty key must never own
         // anything, or an unauthenticated socket would own every room whose id
         // starts with the empty string — which is all of them.
         assert!(!owns_room("", "anything"));
         assert!(!owns_room("", ""));
+        assert!(!owns_room("", "-inbox"));
+    }
+
+    #[test]
+    fn room_failure_payload_includes_room_id_code_and_truncates_oversized_utf8_safely() {
+        let normal = room_failure_payload(
+            "02aa-inbox",
+            ERR_WEBSOCKET_ROOM_NOT_OWNED,
+            "You may only join your own room",
+        );
+        assert_eq!(
+            normal,
+            serde_json::json!({
+                "roomId": "02aa-inbox",
+                "code": "ERR_WEBSOCKET_ROOM_NOT_OWNED",
+                "reason": "You may only join your own room",
+            })
+        );
+
+        let empty = room_failure_payload("", ERR_WEBSOCKET_INVALID_ROOM, "Invalid room ID");
+        assert_eq!(
+            empty,
+            serde_json::json!({
+                "roomId": "",
+                "code": "ERR_WEBSOCKET_INVALID_ROOM",
+                "reason": "Invalid room ID",
+            })
+        );
+
+        // Multi-byte UTF-8 string straddling MAX_ROOM_ID_BYTES must truncate on
+        // a char boundary without panicking and never exceed MAX_ROOM_ID_BYTES.
+        let mut oversized = "a".repeat(MAX_ROOM_ID_BYTES - 1);
+        oversized.push('🔥'); // 4-byte char crossing the 256-byte mark
+        let truncated =
+            room_failure_payload(&oversized, ERR_WEBSOCKET_INVALID_ROOM, "Invalid room ID");
+        let echoed = truncated
+            .get("roomId")
+            .and_then(Value::as_str)
+            .expect("roomId string");
+        assert_eq!(echoed.len(), MAX_ROOM_ID_BYTES - 1);
+        assert_eq!(
+            truncated.get("code").and_then(Value::as_str),
+            Some(ERR_WEBSOCKET_INVALID_ROOM)
+        );
+    }
+
+    #[test]
+    fn keepalive_room_iter_limit_caps_unlimited_server_config_per_frame() {
+        assert_eq!(keepalive_room_iter_limit(0), MAX_KEEPALIVE_ROOMS_PER_FRAME);
+        assert_eq!(keepalive_room_iter_limit(16), 16);
+        assert_eq!(keepalive_room_iter_limit(256), 256);
     }
 
     #[tokio::test]

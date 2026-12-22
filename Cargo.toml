@@ -19,8 +19,8 @@ client = ["dep:rust_socketio", "dep:url"]
 
 [dependencies]
 # BRC-103 auth engine (Peer, Transport, AuthMessage) — we wrap, never reimplement.
-# Local 0.8 validation source. Keep this path until the release is published;
-# using a second SDK source would split WalletInterface/Peer types in consumers.
+# Resolved via `[patch.crates-io]` below until the matching `bsv-sdk` release is
+# published; using a second SDK source would split WalletInterface/Peer types in consumers.
 bsv-sdk = { version = "0.8.0", features = ["network"] }
 
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }

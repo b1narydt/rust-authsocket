@@ -161,7 +161,7 @@ pub use wire::{
     decode_event_checked, encode_event_checked, is_valid_identity_key, room_id, split_room_id,
     try_encode_event, validate_event_name, WireError, AUTH_MESSAGE_EVENT,
     DEFAULT_MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_DEPTH, MAX_EVENT_NAME_BYTES, MAX_EVENT_NODES,
-    RESERVED_EVENT_NAMES, UNSAFE_KEYS,
+    MAX_ROOM_ID_BYTES, RESERVED_EVENT_NAMES, UNSAFE_KEYS,
 };
 
 #[cfg(feature = "server")]
@@ -177,14 +177,13 @@ pub use server::{
     CERTIFICATE_AUTHORIZATION_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_MAX_HANDSHAKES_PER_CONNECTION, DEFAULT_MAX_ROOMS_PER_CONNECTION,
     DEFAULT_MIN_ROTATION_INTERVAL, MAX_DEFERRED_EVENTS, MAX_DEFERRED_EVENT_BYTES,
-    MAX_ROOM_ID_BYTES,
 };
 #[cfg(feature = "server")]
 pub use server_io::{
     attach, attach_with_options, emit_signed_to_all, emit_signed_to_identity, emit_signed_to_room,
     emit_signed_to_socket, emit_signed_to_socket_for, recommended_socket_io_builder,
     send_certificate_response, AppDispatcher, AttachOptions, DEFAULT_PENDING_CONNECT_TTL,
-    RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES,
+    MAX_KEEPALIVE_ROOMS_PER_FRAME, RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES,
 };
 
 #[cfg(feature = "client")]

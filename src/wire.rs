@@ -30,6 +30,10 @@ pub const DEFAULT_MAX_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum UTF-8 byte length of an application event name (matches TS & Go).
 pub const MAX_EVENT_NAME_BYTES: usize = 256;
 
+/// Maximum UTF-8 byte length of a single room identifier accepted into server
+/// room membership or echoed verbatim in room failure events (P0-3 / R3-P1-1).
+pub const MAX_ROOM_ID_BYTES: usize = 256;
+
 /// Maximum JSON container nesting depth for an application event envelope
 /// (matches TS & Go; root envelope object is at depth `0`).
 pub const MAX_EVENT_DEPTH: usize = 64;

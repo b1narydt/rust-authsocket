@@ -56,7 +56,7 @@ use crate::peer_session::VerifiedEvent;
 use crate::transport::MAX_PENDING_AUTH_MESSAGES;
 use crate::wire::{
     decode_event_checked, encode_event_checked, is_valid_identity_key, AUTH_MESSAGE_EVENT,
-    DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+    DEFAULT_MAX_EVENT_PAYLOAD_BYTES, MAX_ROOM_ID_BYTES,
 };
 
 /// Maximum URL length accepted by [`validate_socket_url`] (matches TS & Go).
@@ -113,15 +113,6 @@ fn maybe_shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
     }
 }
 
-/// Compact a `HashSet` when its capacity has grown far above its current
-/// occupancy (M-6).
-fn maybe_shrink_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
-    let cap = set.capacity();
-    if cap > 64 && set.len().saturating_mul(4) < cap {
-        set.shrink_to(set.len().saturating_mul(2).max(32));
-    }
-}
-
 fn authentication_success_wait_budget(
     certificate_requested: bool,
     configured_timeout: Duration,
@@ -147,7 +138,21 @@ pub enum ClientErrorPhase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientErrorContext {
     pub phase: ClientErrorPhase,
+    /// Socket.IO session identifier, when exposed by the underlying transport
+    /// (`None` with `rust_socketio` 0.6; retained for parity with
+    /// `ServerErrorContext` and TS `AuthSocketClientErrorContext`).
+    pub socket_id: Option<String>,
     pub event_name: Option<String>,
+}
+
+impl ClientErrorContext {
+    fn new(phase: ClientErrorPhase, event_name: Option<String>) -> Self {
+        Self {
+            phase,
+            socket_id: None,
+            event_name,
+        }
+    }
 }
 
 /// Hook for observing contained client-side authsocket errors (matches TS
@@ -973,10 +978,7 @@ fn invoke_disconnect_callback(cb: &DisconnectHandler, on_error: &Option<ClientEr
         report_client_error(
             on_error,
             format!("on_disconnect handler panicked: {msg}"),
-            ClientErrorContext {
-                phase: ClientErrorPhase::Application,
-                event_name: Some("disconnect".into()),
-            },
+            ClientErrorContext::new(ClientErrorPhase::Application, Some("disconnect".into())),
         );
     }
 }
@@ -1007,6 +1009,116 @@ const MAX_PENDING_ROOM_JOINS: usize = 64;
 /// error bursts cannot spam signed `authenticated` probes (P2-7).
 const ERROR_PROBE_COOLDOWN_MS: u64 = 1_000;
 
+/// Atomic room membership state shared between `join_room`, `leave_room`,
+/// keepalive probes, and the inbound `joinedRoom`/`joinFailed` dispatcher.
+///
+/// Keeping `joined` and `pending_joins` under one mutex with per-attempt
+/// generation counters eliminates the `join_room` vs `joinFailed` TOCTOU race
+/// (`R3-P1-2`) and ensures attributed `joinFailed` events clean both structures
+/// atomically without extra allocations (`R3-P1-1`).
+#[derive(Default)]
+struct RoomMembershipState {
+    /// Rooms currently believed joined, mapped to the join-attempt generation
+    /// that inserted them. Optimistically inserted before `emit("joinRoom")`
+    /// awaits; removed on emit error (matching generation only), `joinFailed`,
+    /// or `leave_room`.
+    joined: HashMap<String, u64>,
+    /// Bounded FIFO queue of in-flight `(generation, room_id)` join requests
+    /// (used for attributed cleanup and legacy room-less `joinFailed` fallback).
+    pending_joins: VecDeque<(u64, String)>,
+    next_gen: u64,
+}
+
+impl RoomMembershipState {
+    /// Optimistically record `room_id` before emitting `joinRoom`. Returns
+    /// `None` if `room_id` is already present (idempotent no-op), or
+    /// `Some(gen)` identifying this join attempt for rollback if `emit` fails.
+    fn begin_join(&mut self, room_id: &str) -> Option<u64> {
+        if self.joined.contains_key(room_id) {
+            return None;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen = self.next_gen;
+        self.joined.insert(room_id.to_string(), gen);
+        if self.pending_joins.len() >= MAX_PENDING_ROOM_JOINS {
+            self.pending_joins.pop_front();
+        }
+        self.pending_joins.push_back((gen, room_id.to_string()));
+        Some(gen)
+    }
+
+    /// Roll back a failed `emit("joinRoom")` call without clobbering a newer
+    /// concurrent `join_room` for the same `room_id`.
+    fn rollback_join(&mut self, gen: u64, room_id: &str) {
+        if let Some(pos) = self.pending_joins.iter().rposition(|(g, _)| *g == gen) {
+            self.pending_joins.remove(pos);
+        }
+        if self.joined.get(room_id) == Some(&gen) {
+            self.joined.remove(room_id);
+            maybe_shrink_map(&mut self.joined);
+        }
+    }
+
+    /// Server confirmed `joinedRoom` — drop its in-flight tracking entry.
+    fn on_joined_room(&mut self, confirmed: &str) {
+        if let Some(pos) = self.pending_joins.iter().position(|(_, r)| r == confirmed) {
+            self.pending_joins.remove(pos);
+        }
+    }
+
+    /// Server rejected a join (`joinFailed`) — evict from both `pending_joins`
+    /// and `joined` so keepalive never re-asserts a refused room (`R3-P1-1`,
+    /// `R3-P1-2`). Falls back to FIFO `pending_joins.pop_front()` only when a
+    /// legacy server omits `roomId`.
+    fn on_join_failed(&mut self, room_id: Option<&str>) {
+        if let Some(rejected) = room_id {
+            if let Some(pos) = self.pending_joins.iter().position(|(_, r)| r == rejected) {
+                self.pending_joins.remove(pos);
+            }
+            if self.joined.remove(rejected).is_some() {
+                maybe_shrink_map(&mut self.joined);
+            } else if !rejected.is_empty() {
+                // Server truncates oversized untrusted room IDs (> MAX_ROOM_ID_BYTES)
+                // before echoing `roomId`; evict a matching oversized pending entry.
+                if let Some(pos) = self
+                    .pending_joins
+                    .iter()
+                    .position(|(_, r)| r.len() > MAX_ROOM_ID_BYTES && r.starts_with(rejected))
+                {
+                    if let Some((_, full_room)) = self.pending_joins.remove(pos) {
+                        if self.joined.remove(&full_room).is_some() {
+                            maybe_shrink_map(&mut self.joined);
+                        }
+                    }
+                }
+            }
+        } else if let Some((_gen, rejected)) = self.pending_joins.pop_front() {
+            if self.joined.remove(&rejected).is_some() {
+                maybe_shrink_map(&mut self.joined);
+            }
+        }
+    }
+
+    /// Remove `room_id` unconditionally on local `leave_room`.
+    fn leave_room(&mut self, room_id: &str) {
+        if self.joined.remove(room_id).is_some() {
+            maybe_shrink_map(&mut self.joined);
+        }
+        self.pending_joins.retain(|(_, r)| r != room_id);
+    }
+
+    /// Snapshot current room IDs for keepalive re-assertion.
+    fn snapshot_joined(&self) -> Vec<String> {
+        self.joined.keys().cloned().collect()
+    }
+
+    /// Clear all room state and release backing capacity on teardown.
+    fn clear(&mut self) {
+        self.joined = HashMap::new();
+        self.pending_joins = VecDeque::new();
+    }
+}
+
 /// Unified, idempotent teardown controller shared by `ConnectAbortGuard`,
 /// `AuthSocketClient::disconnect`, `AuthSocketClient::drop`, the read-deadline
 /// watchdog, keepalive, dispatcher, and socket close handlers (M-1, M-7).
@@ -1027,8 +1139,7 @@ struct ClientTeardown {
     handlers: HandlerMap,
     fallback: Arc<SyncMutex<Option<FallbackHandler>>>,
     disconnect_state: SharedDisconnectState,
-    joined_rooms: Arc<SyncMutex<HashSet<String>>>,
-    pending_joins: Arc<SyncMutex<VecDeque<String>>>,
+    room_state: Arc<SyncMutex<RoomMembershipState>>,
     signer: SyncMutex<Option<Signer>>,
     peer_cleanup: SyncMutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
@@ -1106,8 +1217,7 @@ impl ClientTeardown {
 
         *self.handlers.lock() = HashMap::new();
         *self.fallback.lock() = None;
-        *self.joined_rooms.lock() = HashSet::new();
-        *self.pending_joins.lock() = VecDeque::new();
+        self.room_state.lock().clear();
 
         fire_disconnect_once(&self.disconnect_state, &self.on_error);
         self.disconnect_state.lock().handlers = Vec::new();
@@ -1581,12 +1691,9 @@ pub struct AuthSocketClient {
     fallback: Arc<SyncMutex<Option<FallbackHandler>>>,
     /// Disconnect listeners and fired latch protected atomically (P2-7).
     disconnect_state: SharedDisconnectState,
-    /// Rooms currently joined (idempotency on join_room; re-asserted in every
-    /// keepalive probe so hub-side membership self-heals).
-    joined_rooms: Arc<SyncMutex<HashSet<String>>>,
-    /// FIFO queue of in-flight `joinRoom` requests so a server `joinFailed`
-    /// reply evicts the rejected room instead of re-asserting it forever (P2-9).
-    pending_joins: Arc<SyncMutex<VecDeque<String>>>,
+    /// Atomic joined-room & pending-join tracking (idempotency on `join_room`,
+    /// keepalive re-assertion, and race-free `joinFailed` eviction — R3-P1-1/2).
+    room_state: Arc<SyncMutex<RoomMembershipState>>,
     /// True once authenticated AND the socket is live.
     connected: Arc<AtomicBool>,
     /// DEATH LATCH — set (never cleared) the moment any component declares the
@@ -1739,10 +1846,8 @@ impl AuthSocketClient {
         let fallback: Arc<SyncMutex<Option<FallbackHandler>>> = Arc::new(SyncMutex::new(None));
         let disconnect_state: SharedDisconnectState =
             Arc::new(SyncMutex::new(DisconnectState::default()));
-        let joined_rooms: Arc<SyncMutex<HashSet<String>>> =
-            Arc::new(SyncMutex::new(HashSet::new()));
-        let pending_joins: Arc<SyncMutex<VecDeque<String>>> =
-            Arc::new(SyncMutex::new(VecDeque::new()));
+        let room_state: Arc<SyncMutex<RoomMembershipState>> =
+            Arc::new(SyncMutex::new(RoomMembershipState::default()));
         let connected = Arc::new(AtomicBool::new(false));
         let dead = Arc::new(AtomicBool::new(false));
         let last_inbound_ms = Arc::new(AtomicU64::new(now_ms()));
@@ -1819,10 +1924,10 @@ impl AuthSocketClient {
                         report_client_error(
                             &on_error,
                             reason.clone(),
-                            ClientErrorContext {
-                                phase: ClientErrorPhase::Authentication,
-                                event_name: Some(AUTH_MESSAGE_EVENT.into()),
-                            },
+                            ClientErrorContext::new(
+                                ClientErrorPhase::Authentication,
+                                Some(AUTH_MESSAGE_EVENT.into()),
+                            ),
                         );
                         // Fail closed (P1-2): malformed authMessage indicates a
                         // broken or malicious peer; do not silently ignore.
@@ -1854,10 +1959,10 @@ impl AuthSocketClient {
                         report_client_error(
                             &on_error,
                             "rejected unsolicited inbound initialRequest from server".into(),
-                            ClientErrorContext {
-                                phase: ClientErrorPhase::Authentication,
-                                event_name: Some(AUTH_MESSAGE_EVENT.into()),
-                            },
+                            ClientErrorContext::new(
+                                ClientErrorPhase::Authentication,
+                                Some(AUTH_MESSAGE_EVENT.into()),
+                            ),
                         );
                         return;
                     }
@@ -1874,10 +1979,10 @@ impl AuthSocketClient {
                             report_client_error(
                                 &on_error,
                                 "dropped authMessage from foreign identity".into(),
-                                ClientErrorContext {
-                                    phase: ClientErrorPhase::Authentication,
-                                    event_name: Some(AUTH_MESSAGE_EVENT.into()),
-                                },
+                                ClientErrorContext::new(
+                                    ClientErrorPhase::Authentication,
+                                    Some(AUTH_MESSAGE_EVENT.into()),
+                                ),
                             );
                             return;
                         }
@@ -1914,10 +2019,10 @@ impl AuthSocketClient {
                                     report_client_error(
                                         &on_error,
                                         reason.clone(),
-                                        ClientErrorContext {
-                                            phase: ClientErrorPhase::Authentication,
-                                            event_name: Some(AUTH_MESSAGE_EVENT.into()),
-                                        },
+                                        ClientErrorContext::new(
+                                            ClientErrorPhase::Authentication,
+                                            Some(AUTH_MESSAGE_EVENT.into()),
+                                        ),
                                     );
                                     dead.store(true, Ordering::SeqCst);
                                     conn.store(false, Ordering::SeqCst);
@@ -1993,10 +2098,7 @@ impl AuthSocketClient {
                     report_client_error(
                         &on_error,
                         format!("transport error: {payload:?}"),
-                        ClientErrorContext {
-                            phase: ClientErrorPhase::Connection,
-                            event_name: None,
-                        },
+                        ClientErrorContext::new(ClientErrorPhase::Connection, None),
                     );
                     // Debounce error-triggered keepalive probes so rapid
                     // Event::Error bursts do not spam signed probes (P2-7).
@@ -2039,8 +2141,7 @@ impl AuthSocketClient {
             handlers: handlers.clone(),
             fallback: fallback.clone(),
             disconnect_state: disconnect_state.clone(),
-            joined_rooms: joined_rooms.clone(),
-            pending_joins: pending_joins.clone(),
+            room_state: room_state.clone(),
             signer: SyncMutex::new(None),
             peer_cleanup: SyncMutex::new(None),
             tasks: SyncMutex::new(Vec::new()),
@@ -2095,10 +2196,7 @@ impl AuthSocketClient {
                                 report_client_error(
                                     &on_error_cert,
                                     format!("on_certificates_received handler panicked: {msg}"),
-                                    ClientErrorContext {
-                                        phase: ClientErrorPhase::Authentication,
-                                        event_name: None,
-                                    },
+                                    ClientErrorContext::new(ClientErrorPhase::Authentication, None),
                                 );
                             }
                         }
@@ -2127,10 +2225,7 @@ impl AuthSocketClient {
                 report_client_error(
                     &on_error_peer,
                     err_text.clone(),
-                    ClientErrorContext {
-                        phase: ClientErrorPhase::Authentication,
-                        event_name: None,
-                    },
+                    ClientErrorContext::new(ClientErrorPhase::Authentication, None),
                 );
                 if expects_server_certificates
                     && !handshake_complete_peer.load(Ordering::Acquire)
@@ -2234,10 +2329,10 @@ impl AuthSocketClient {
                                     report_client_error(
                                         &on_error_provider,
                                         format!("certificate provider panicked: {msg}"),
-                                        ClientErrorContext {
-                                            phase: ClientErrorPhase::Authentication,
-                                            event_name: None,
-                                        },
+                                        ClientErrorContext::new(
+                                            ClientErrorPhase::Authentication,
+                                            None,
+                                        ),
                                     );
                                     Err(format!("certificate provider panicked: {msg}"))
                                 }
@@ -2248,10 +2343,10 @@ impl AuthSocketClient {
                                 report_client_error(
                                     &on_error_provider,
                                     format!("certificate provider panicked: {msg}"),
-                                    ClientErrorContext {
-                                        phase: ClientErrorPhase::Authentication,
-                                        event_name: None,
-                                    },
+                                    ClientErrorContext::new(
+                                        ClientErrorPhase::Authentication,
+                                        None,
+                                    ),
                                 );
                                 Err(format!("certificate provider panicked: {msg}"))
                             }
@@ -2285,10 +2380,7 @@ impl AuthSocketClient {
                             report_client_error(
                                 &on_error_provider,
                                 msg.clone(),
-                                ClientErrorContext {
-                                    phase: ClientErrorPhase::Authentication,
-                                    event_name: None,
-                                },
+                                ClientErrorContext::new(ClientErrorPhase::Authentication, None),
                             );
                             Err(msg)
                         }
@@ -2512,8 +2604,7 @@ impl AuthSocketClient {
             let handlers = handlers.clone();
             let fallback = fallback.clone();
             let connected_for_dispatch = connected.clone();
-            let joined_rooms_dispatch = joined_rooms.clone();
-            let pending_joins_dispatch = pending_joins.clone();
+            let room_state_dispatch = room_state.clone();
             let last_inbound_for_dispatch = last_inbound_ms.clone();
             let expected_sender = server_identity_key.clone();
             let max_bytes = options.max_event_payload_bytes;
@@ -2534,10 +2625,7 @@ impl AuthSocketClient {
                                 report_client_error(
                                     &on_error_dispatch,
                                     "dropped general message from foreign identity".into(),
-                                    ClientErrorContext {
-                                        phase: ClientErrorPhase::Authentication,
-                                        event_name: None,
-                                    },
+                                    ClientErrorContext::new(ClientErrorPhase::Authentication, None),
                                 );
                                 continue;
                             }
@@ -2558,10 +2646,10 @@ impl AuthSocketClient {
                                         report_client_error(
                                             &on_error_dispatch,
                                             err.to_string(),
-                                            ClientErrorContext {
-                                                phase: ClientErrorPhase::Application,
-                                                event_name: None,
-                                            },
+                                            ClientErrorContext::new(
+                                                ClientErrorPhase::Application,
+                                                None,
+                                            ),
                                         );
                                         if let Some(tx) = auth_success_shared.lock().take() {
                                             let _ = tx.send(Err(reason.clone()));
@@ -2594,27 +2682,15 @@ impl AuthSocketClient {
                                 if let Some(confirmed) =
                                     data.get("roomId").and_then(Value::as_str)
                                 {
-                                    let mut pending = pending_joins_dispatch.lock();
-                                    if let Some(pos) =
-                                        pending.iter().position(|r| r == confirmed)
-                                    {
-                                        pending.remove(pos);
-                                    }
+                                    room_state_dispatch.lock().on_joined_room(confirmed);
                                 }
                             } else if event_name == "joinFailed" {
-                                // Evict rejected room so keepalive does not
-                                // re-assert a rejected membership forever (P2-9).
-                                let rejected_room = data
-                                    .get("roomId")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .or_else(|| pending_joins_dispatch.lock().pop_front());
-                                if let Some(rejected_room) = rejected_room {
-                                    let mut rooms = joined_rooms_dispatch.lock();
-                                    if rooms.remove(&rejected_room) {
-                                        maybe_shrink_set(&mut rooms);
-                                    }
-                                }
+                                // Atomically evict rejected room from both
+                                // `pending_joins` and `joined` so keepalive
+                                // never re-asserts a refused membership
+                                // (R3-P1-1, R3-P1-2).
+                                let rejected = data.get("roomId").and_then(Value::as_str);
+                                room_state_dispatch.lock().on_join_failed(rejected);
                             }
 
                             // Snapshot matching handlers and remove any `once`
@@ -2709,10 +2785,10 @@ impl AuthSocketClient {
                                 report_client_error(
                                     &on_error_dispatch,
                                     reason.clone(),
-                                    ClientErrorContext {
-                                        phase: ClientErrorPhase::Application,
-                                        event_name: Some(event_name),
-                                    },
+                                    ClientErrorContext::new(
+                                        ClientErrorPhase::Application,
+                                        Some(event_name),
+                                    ),
                                 );
                                 if let Some(tx) = auth_success_shared.lock().take() {
                                     let _ = tx.send(Err(reason.clone()));
@@ -2775,7 +2851,7 @@ impl AuthSocketClient {
                 let identity_for_keepalive = identity_key.to_string();
                 let connected_for_keepalive = connected.clone();
                 let dead_for_keepalive = dead.clone();
-                let rooms_for_keepalive = joined_rooms.clone();
+                let rooms_for_keepalive = room_state.clone();
                 let transport_error_keepalive = transport_error.clone();
                 let weak_teardown = Arc::downgrade(&teardown);
                 let on_error_keepalive = options.on_error.clone();
@@ -2802,10 +2878,7 @@ impl AuthSocketClient {
                         let Some(keepalive_signer) = td.current_signer() else {
                             break;
                         };
-                        let rooms: Vec<String> = {
-                            let guard = rooms_for_keepalive.lock();
-                            guard.iter().cloned().collect()
-                        };
+                        let rooms = rooms_for_keepalive.lock().snapshot_joined();
                         let ping_data =
                             json!({ "identityKey": identity_for_keepalive, "rooms": rooms });
                         match sign_event_with_retry(&keepalive_signer, || {
@@ -2815,32 +2888,39 @@ impl AuthSocketClient {
                         .await
                         {
                             Ok(signed) => {
+                                if dead_for_keepalive.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 if let Err(err) =
                                     emit_auth_message(&keepalive_client, &signed).await
                                 {
-                                    report_client_error(
-                                        &on_error_keepalive,
-                                        err,
-                                        ClientErrorContext {
-                                            phase: ClientErrorPhase::Send,
-                                            event_name: Some("authenticated".into()),
-                                        },
-                                    );
+                                    if !dead_for_keepalive.load(Ordering::SeqCst) {
+                                        report_client_error(
+                                            &on_error_keepalive,
+                                            err,
+                                            ClientErrorContext::new(
+                                                ClientErrorPhase::Send,
+                                                Some("authenticated".into()),
+                                            ),
+                                        );
+                                    }
                                     td.terminate(true);
                                     break;
                                 }
                             }
                             Err(err) => {
-                                // Report keepalive signing/rotation failure before
-                                // terminating so consumers observe diagnostics (P2-6).
-                                report_client_error(
-                                    &on_error_keepalive,
-                                    err.into_message(),
-                                    ClientErrorContext {
-                                        phase: ClientErrorPhase::Send,
-                                        event_name: Some("authenticated".into()),
-                                    },
-                                );
+                                if !dead_for_keepalive.load(Ordering::SeqCst) {
+                                    // Report keepalive signing/rotation failure before
+                                    // terminating so consumers observe diagnostics (P2-6).
+                                    report_client_error(
+                                        &on_error_keepalive,
+                                        err.into_message(),
+                                        ClientErrorContext::new(
+                                            ClientErrorPhase::Send,
+                                            Some("authenticated".into()),
+                                        ),
+                                    );
+                                }
                                 td.terminate(true);
                                 break;
                             }
@@ -2856,6 +2936,7 @@ impl AuthSocketClient {
                 let watchdog_last_inbound = last_inbound_ms.clone();
                 let watchdog_connected = connected.clone();
                 let watchdog_dead = dead.clone();
+                let watchdog_handshake_complete = initial_handshake_complete.clone();
                 let weak_teardown = Arc::downgrade(&teardown);
                 let read_deadline = options.read_deadline;
                 let read_deadline_ms = read_deadline.as_millis() as u64;
@@ -2868,7 +2949,9 @@ impl AuthSocketClient {
                         if watchdog_dead.load(Ordering::SeqCst) {
                             break;
                         }
-                        if !watchdog_connected.load(Ordering::SeqCst) {
+                        if !watchdog_connected.load(Ordering::SeqCst)
+                            || !watchdog_handshake_complete.load(Ordering::Acquire)
+                        {
                             continue;
                         }
                         let last = watchdog_last_inbound.load(Ordering::SeqCst);
@@ -2965,8 +3048,7 @@ impl AuthSocketClient {
             next_handler_id: AtomicU64::new(1),
             fallback,
             disconnect_state,
-            joined_rooms,
-            pending_joins,
+            room_state,
             connected,
             dead,
             last_inbound_ms,
@@ -3141,10 +3223,7 @@ impl AuthSocketClient {
                 report_client_error(
                     &self.on_error,
                     msg.clone(),
-                    ClientErrorContext {
-                        phase: ClientErrorPhase::Send,
-                        event_name: Some(event_name.to_string()),
-                    },
+                    ClientErrorContext::new(ClientErrorPhase::Send, Some(event_name.to_string())),
                 );
                 if terminal {
                     // Fail closed on server identity mismatch or unrecoverable
@@ -3159,10 +3238,7 @@ impl AuthSocketClient {
             report_client_error(
                 &self.on_error,
                 e.clone(),
-                ClientErrorContext {
-                    phase: ClientErrorPhase::Send,
-                    event_name: Some(event_name.to_string()),
-                },
+                ClientErrorContext::new(ClientErrorPhase::Send, Some(event_name.to_string())),
             );
             self.teardown.terminate(true);
             return Err(ClientError::WebSocket(e));
@@ -3172,29 +3248,25 @@ impl AuthSocketClient {
 
     /// Join a room (idempotent). Sent as a signed `joinRoom` general message;
     /// the server only allows joining your own room.
+    ///
+    /// Membership is recorded optimistically under `room_state` BEFORE awaiting
+    /// `emit("joinRoom", ...)` and rolled back on `emit` error or `joinFailed`,
+    /// eliminating the fast-loopback TOCTOU race where `joinFailed` arrives
+    /// before `emit()` resumes (`R3-P1-2`).
     pub async fn join_room(&self, room_id: &str) -> Result<(), ClientError> {
-        {
-            let guard = self.joined_rooms.lock();
-            if guard.contains(room_id) {
+        let gen = {
+            let mut state = self.room_state.lock();
+            if self.dead.load(Ordering::SeqCst) {
+                return Err(ClientError::WebSocket("socket is disconnected".into()));
+            }
+            let Some(gen) = state.begin_join(room_id) else {
                 return Ok(());
-            }
-        }
-        {
-            let mut pending = self.pending_joins.lock();
-            if pending.len() >= MAX_PENDING_ROOM_JOINS {
-                pending.pop_front();
-            }
-            pending.push_back(room_id.to_string());
-        }
+            };
+            gen
+        };
         if let Err(err) = self.emit("joinRoom", &json!(room_id)).await {
-            let mut pending = self.pending_joins.lock();
-            if let Some(pos) = pending.iter().rposition(|r| r == room_id) {
-                pending.remove(pos);
-            }
+            self.room_state.lock().rollback_join(gen, room_id);
             return Err(err);
-        }
-        if !self.dead.load(Ordering::SeqCst) {
-            self.joined_rooms.lock().insert(room_id.to_string());
         }
         Ok(())
     }
@@ -3202,16 +3274,7 @@ impl AuthSocketClient {
     /// Leave a room. Local state is torn down unconditionally before the wire
     /// emit, so a dead socket cannot leave stale membership behind.
     pub async fn leave_room(&self, room_id: &str) -> Result<(), ClientError> {
-        {
-            let mut rooms = self.joined_rooms.lock();
-            if rooms.remove(room_id) {
-                maybe_shrink_set(&mut rooms);
-            }
-        }
-        {
-            let mut pending = self.pending_joins.lock();
-            pending.retain(|r| r != room_id);
-        }
+        self.room_state.lock().leave_room(room_id);
         self.emit("leaveRoom", &json!(room_id)).await
     }
 
@@ -3480,20 +3543,21 @@ mod tests {
     }
 
     #[test]
-    fn client_map_and_set_compaction_reclaims_storm_capacity() {
+    fn client_map_and_room_state_compaction_reclaims_storm_capacity() {
         let mut map: HashMap<String, usize> = HashMap::new();
-        let mut set: HashSet<String> = HashSet::new();
+        let mut rooms = RoomMembershipState::default();
         for i in 0..300 {
             map.insert(format!("event-{i}"), i);
-            set.insert(format!("room-{i}"));
+            assert!(rooms.begin_join(&format!("room-{i}")).is_some());
         }
         assert!(map.capacity() >= 300);
-        assert!(set.capacity() >= 300);
+        assert!(rooms.joined.capacity() >= 300);
 
         map.clear();
-        set.clear();
         maybe_shrink_map(&mut map);
-        maybe_shrink_set(&mut set);
+        for i in 0..300 {
+            rooms.leave_room(&format!("room-{i}"));
+        }
 
         assert!(
             map.capacity() <= 64,
@@ -3501,9 +3565,9 @@ mod tests {
             map.capacity()
         );
         assert!(
-            set.capacity() <= 64,
-            "set did not compact: {}",
-            set.capacity()
+            rooms.joined.capacity() <= 64,
+            "room membership map did not compact: {}",
+            rooms.joined.capacity()
         );
     }
 
@@ -3955,5 +4019,96 @@ mod tests {
         for pump in pumps {
             pump.abort();
         }
+    }
+
+    #[test]
+    fn attributed_join_failed_evicts_both_joined_and_pending_joins_without_evicting_other_rooms() {
+        // R3-P1-1 regression:
+        // 1. Concurrent joins A (valid) and B (rejected) are both in flight.
+        // 2. Attributed `joinFailed` for B arrives BEFORE `joinedRoom` for A.
+        //    B must be removed from BOTH `joined` and `pending_joins` while A
+        //    stays intact.
+        // 3. A subsequent legacy room-less `joinFailed` (from an older server)
+        //    must pop the next actual pending join (C), never stale B.
+        let mut state = RoomMembershipState::default();
+        assert!(state.begin_join("room-a").is_some());
+        assert!(state.begin_join("room-b").is_some());
+        assert!(state.begin_join("room-c").is_some());
+
+        // Out-of-order attributed rejection for room-b.
+        state.on_join_failed(Some("room-b"));
+        assert!(!state.joined.contains_key("room-b"));
+        assert!(state.joined.contains_key("room-a"));
+        assert!(state.joined.contains_key("room-c"));
+        assert!(
+            state.pending_joins.iter().all(|(_, r)| r != "room-b"),
+            "attributed joinFailed must also remove room-b from pending_joins"
+        );
+
+        // Confirm room-a.
+        state.on_joined_room("room-a");
+        assert!(state.joined.contains_key("room-a"));
+        assert_eq!(state.pending_joins.len(), 1);
+        assert_eq!(state.pending_joins[0].1, "room-c");
+
+        // Legacy room-less joinFailed evicts room-c cleanly, leaving room-a intact.
+        state.on_join_failed(None);
+        assert!(!state.joined.contains_key("room-c"));
+        assert!(state.joined.contains_key("room-a"));
+        assert!(state.pending_joins.is_empty());
+
+        // Oversized room truncated by server (> MAX_ROOM_ID_BYTES) is also evicted.
+        let oversized = "x".repeat(MAX_ROOM_ID_BYTES + 32);
+        assert!(state.begin_join(&oversized).is_some());
+        let echoed_prefix = &oversized[..MAX_ROOM_ID_BYTES];
+        state.on_join_failed(Some(echoed_prefix));
+        assert!(!state.joined.contains_key(&oversized));
+        assert!(state.pending_joins.is_empty());
+    }
+
+    #[test]
+    fn fast_join_failed_during_in_flight_emit_never_leaves_rejected_room_joined() {
+        // R3-P1-2 regression:
+        // 1. `join_room` calls `begin_join("foreign")` BEFORE awaiting `emit`.
+        // 2. On a fast loopback link, `joinFailed` arrives and invokes
+        //    `on_join_failed(Some("foreign"))` BEFORE `emit` resumes.
+        // 3. `emit` completes with Ok(()) — `join_room` does NOT re-insert.
+        //    The keepalive snapshot must not contain "foreign", and a retry
+        //    `begin_join("foreign")` must not be short-circuited as idempotent.
+        let mut state = RoomMembershipState::default();
+        let gen1 = state
+            .begin_join("foreign-room")
+            .expect("initial join attempt recorded");
+        assert!(state.joined.contains_key("foreign-room"));
+
+        // Duplicate concurrent join while in-flight is idempotent.
+        assert!(state.begin_join("foreign-room").is_none());
+
+        // Fast server rejection arrives while emit is still awaiting.
+        state.on_join_failed(Some("foreign-room"));
+
+        // After emit returns Ok(()), no re-insert occurs: keepalive sees nothing.
+        assert!(
+            state.snapshot_joined().is_empty(),
+            "rejected room must never remain in joined set for keepalive"
+        );
+        assert!(state.pending_joins.is_empty());
+
+        // A later retry is allowed (not blocked by stale idempotency entry),
+        // and rolling back stale `gen1` cannot clobber the newer `gen2` join.
+        let gen2 = state
+            .begin_join("foreign-room")
+            .expect("retry after rejection must be permitted");
+        assert_ne!(gen1, gen2);
+        state.rollback_join(gen1, "foreign-room");
+        assert!(
+            state.joined.contains_key("foreign-room"),
+            "stale gen1 rollback must not clobber newer gen2 join"
+        );
+
+        // Rolling back matching `gen2` on emit error removes it cleanly.
+        state.rollback_join(gen2, "foreign-room");
+        assert!(state.joined.is_empty());
+        assert!(state.pending_joins.is_empty());
     }
 }

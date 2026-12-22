@@ -139,7 +139,7 @@ pub const DEFAULT_MAX_ROOMS_PER_CONNECTION: usize = 256;
 /// Maximum UTF-8 byte length permitted for a room identifier (P0-3). A BSV
 /// compressed pubkey is 66 hex bytes plus `-` (67 bytes), leaving 189 bytes for
 /// the message-box name while bounding `RoomIndex` key memory.
-pub const MAX_ROOM_ID_BYTES: usize = 256;
+pub use crate::wire::MAX_ROOM_ID_BYTES;
 
 /// Why a generation-pinned room join was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -989,6 +989,11 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     /// Cap the number of distinct rooms a single connection may hold in
     /// `RoomIndex` simultaneously (default:
     /// [`DEFAULT_MAX_ROOMS_PER_CONNECTION`], `0` disables the cap).
+    ///
+    /// **Security note:** setting `0` on untrusted networks allows an
+    /// authenticated peer to accumulate unbounded entries in `RoomIndex` across
+    /// requests (each keepalive probe is still bounded per frame by
+    /// `MAX_KEEPALIVE_ROOMS_PER_FRAME`). Prefer a finite limit in production.
     pub fn set_max_rooms_per_connection(&self, max_rooms: usize) {
         *self.max_rooms_per_connection.write() = max_rooms;
     }
@@ -1387,28 +1392,14 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         let (rejected_conn, replaced_conn) = {
             let listeners = self.certificate_request_listeners.read();
             let mut conns = self.conns.write();
-            if enforce_max_total {
+            let exceeds_max_total = enforce_max_total && {
                 let max_total = self.connection_limits.read().max_total;
-                if max_total > 0
+                max_total > 0
                     && conns.by_socket.len() >= max_total
                     && !conns.by_socket.contains_key(&socket_id)
-                {
-                    (Some(conn), None)
-                } else {
-                    if !listeners.is_empty() {
-                        self.install_certificate_request_bridge(&socket_id, &conn);
-                    }
-                    let replaced = conns.by_socket.get(&socket_id).cloned();
-                    if let Some(replaced) = &replaced {
-                        replaced.active.store(false, Ordering::Release);
-                        conns.unbind_identity_of(&socket_id, replaced);
-                    }
-                    conns.by_socket.insert(Arc::clone(&socket_id), conn);
-                    if replaced.is_some() {
-                        self.remove_room_memberships(&socket_id);
-                    }
-                    (None, replaced)
-                }
+            };
+            if exceeds_max_total {
+                (Some(conn), None)
             } else {
                 if !listeners.is_empty() {
                     self.install_certificate_request_bridge(&socket_id, &conn);

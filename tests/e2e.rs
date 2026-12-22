@@ -1195,7 +1195,9 @@ async fn expected_server_identity_key_mismatch_fails_closed() {
 
 #[tokio::test]
 async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
-    let (url, _core, _seen_rx) = boot_server().await;
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    core.set_max_rooms_per_connection(1);
+    let (url, _core, _seen_rx) = boot_server_with_core(core).await;
     let client_identity = identity_of(CLIENT_KEY).await;
     let foreign_identity = identity_of(SERVER_KEY).await;
 
@@ -1208,12 +1210,21 @@ async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
     .expect("connect");
 
     let (join_fail_tx, mut join_fail_rx) = mpsc::unbounded_channel::<Value>();
+    let (joined_tx, mut joined_rx) = mpsc::unbounded_channel::<Value>();
     let (leave_fail_tx, mut leave_fail_rx) = mpsc::unbounded_channel::<Value>();
     client
         .on(
             "joinFailed",
             Arc::new(move |data| {
                 let _ = join_fail_tx.send(data);
+            }),
+        )
+        .await;
+    client
+        .on(
+            "joinedRoom",
+            Arc::new(move |data| {
+                let _ = joined_tx.send(data);
             }),
         )
         .await;
@@ -1226,9 +1237,10 @@ async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
         )
         .await;
 
-    // Foreign room -> exact TS/atlas-relay reason.
+    // Foreign room -> exact TS/atlas-relay reason, roomId, and code (R3-P1-1).
+    let foreign_room = format!("{foreign_identity}-inbox");
     client
-        .join_room(&format!("{foreign_identity}-inbox"))
+        .join_room(&foreign_room)
         .await
         .expect("emit foreign joinRoom");
     let foreign_err = tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
@@ -1237,10 +1249,59 @@ async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
         .expect("joinFailed foreign");
     assert_eq!(
         foreign_err,
-        json!({ "reason": "You may only join your own room" })
+        json!({
+            "roomId": foreign_room,
+            "code": "ERR_WEBSOCKET_ROOM_NOT_OWNED",
+            "reason": "You may only join your own room",
+        })
     );
 
-    // Invalid empty room on joinRoom & leaveRoom -> exact TS/atlas-relay reason.
+    // R3-P1-2 E2E check: calling `join_room(&foreign_room)` a second time must
+    // NOT be short-circuited by stale local membership (i.e. `joinFailed`
+    // evicted it cleanly even on fast loopback, so a second attempt hits the
+    // server and triggers a second `joinFailed`).
+    client
+        .join_room(&foreign_room)
+        .await
+        .expect("retry foreign joinRoom");
+    let foreign_err_2 =
+        tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
+            .await
+            .expect("joinFailed foreign retry timeout")
+            .expect("joinFailed foreign retry");
+    assert_eq!(foreign_err_2, foreign_err);
+
+    // Per-connection room limit exceeded -> ERR_WEBSOCKET_ROOM_LIMIT_EXCEEDED.
+    let own_room_1 = format!("{client_identity}-box1");
+    let own_room_2 = format!("{client_identity}-box2");
+    client
+        .join_room(&own_room_1)
+        .await
+        .expect("join first own room");
+    let joined_1 = tokio::time::timeout(std::time::Duration::from_secs(5), joined_rx.recv())
+        .await
+        .expect("joinedRoom timeout")
+        .expect("joinedRoom");
+    assert_eq!(joined_1, json!({ "roomId": own_room_1 }));
+
+    client
+        .join_room(&own_room_2)
+        .await
+        .expect("emit second own room over cap");
+    let limit_err = tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
+        .await
+        .expect("joinFailed limit timeout")
+        .expect("joinFailed limit");
+    assert_eq!(
+        limit_err,
+        json!({
+            "roomId": own_room_2,
+            "code": "ERR_WEBSOCKET_ROOM_LIMIT_EXCEEDED",
+            "reason": "Room limit exceeded",
+        })
+    );
+
+    // Invalid empty room on joinRoom & leaveRoom -> exact reason, roomId, code.
     client
         .emit("joinRoom", &json!(""))
         .await
@@ -1249,7 +1310,14 @@ async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
         .await
         .expect("joinFailed invalid timeout")
         .expect("joinFailed invalid");
-    assert_eq!(invalid_join, json!({ "reason": "Invalid room ID" }));
+    assert_eq!(
+        invalid_join,
+        json!({
+            "roomId": "",
+            "code": "ERR_WEBSOCKET_INVALID_ROOM",
+            "reason": "Invalid room ID",
+        })
+    );
 
     client
         .emit("leaveRoom", &json!(""))
@@ -1260,7 +1328,58 @@ async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
             .await
             .expect("leaveFailed invalid timeout")
             .expect("leaveFailed invalid");
-    assert_eq!(invalid_leave, json!({ "reason": "Invalid room ID" }));
+    assert_eq!(
+        invalid_leave,
+        json!({
+            "roomId": "",
+            "code": "ERR_WEBSOCKET_INVALID_ROOM",
+            "reason": "Invalid room ID",
+        })
+    );
+
+    // Oversized room ID (> MAX_ROOM_ID_BYTES) rejected on both joinRoom and
+    // leaveRoom with bounded echoed roomId (R3-P1-1, R3-P2-2).
+    let oversized_room = format!(
+        "{client_identity}-{}",
+        "z".repeat(authsocket::MAX_ROOM_ID_BYTES)
+    );
+    let expected_truncated = &oversized_room[..authsocket::MAX_ROOM_ID_BYTES];
+
+    client
+        .join_room(&oversized_room)
+        .await
+        .expect("emit oversized joinRoom");
+    let oversized_join =
+        tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
+            .await
+            .expect("joinFailed oversized timeout")
+            .expect("joinFailed oversized");
+    assert_eq!(
+        oversized_join,
+        json!({
+            "roomId": expected_truncated,
+            "code": "ERR_WEBSOCKET_INVALID_ROOM",
+            "reason": "Invalid room ID",
+        })
+    );
+
+    client
+        .emit("leaveRoom", &json!(oversized_room))
+        .await
+        .expect("emit oversized leaveRoom");
+    let oversized_leave =
+        tokio::time::timeout(std::time::Duration::from_secs(5), leave_fail_rx.recv())
+            .await
+            .expect("leaveFailed oversized timeout")
+            .expect("leaveFailed oversized");
+    assert_eq!(
+        oversized_leave,
+        json!({
+            "roomId": expected_truncated,
+            "code": "ERR_WEBSOCKET_INVALID_ROOM",
+            "reason": "Invalid room ID",
+        })
+    );
 
     client.disconnect().await.expect("disconnect");
 }
