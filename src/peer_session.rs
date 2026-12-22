@@ -17,6 +17,8 @@
 //! [`ChannelTransport`]: crate::transport::ChannelTransport
 
 use std::sync::Arc;
+#[cfg(feature = "server")]
+use std::time::Duration;
 
 #[cfg(feature = "server")]
 use bsv::auth::certificates::VerifiableCertificate;
@@ -28,7 +30,7 @@ use bsv::auth::peer::{OnCertificateRequestReceived, OnCertificatesReceived};
 use bsv::auth::session_manager::{SessionManager, DEFAULT_SEEN_NONCE_CAP};
 use bsv::auth::types::AuthMessage;
 #[cfg(feature = "server")]
-use bsv::auth::types::RequestedCertificateSet;
+use bsv::auth::types::{MessageType, RequestedCertificateSet};
 use bsv::wallet::interfaces::WalletInterface;
 use parking_lot::Mutex as SyncMutex;
 use serde_json::Value;
@@ -37,27 +39,35 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 use crate::transport::ChannelTransport;
-use crate::wire::encode_event;
+use crate::wire::{encode_event_checked, DEFAULT_MAX_EVENT_PAYLOAD_BYTES};
 
-/// The session lifetime for a server `PeerHandle` that is owned by one
+/// Callback invoked when the underlying SDK `Peer` reports a background
+/// verification or dispatch error.
+#[cfg(feature = "server")]
+pub(crate) type PeerErrorCallback = Arc<dyn Fn(Option<MessageType>, String) + Send + Sync>;
+
+/// The default session lifetime for a server `PeerHandle` that is owned by one
 /// Socket.IO connection.
 ///
 /// The connection registry drops the whole handle on transport disconnect or
 /// replacement, so idle expiry is neither the ownership boundary nor needed
-/// to bound its lifetime. Keeping this separate from the SDK default is
-/// essential: HTTP and shared-peer callers still need idle expiry to evict
-/// detached sessions. Replay state remains bounded by the SDK's per-session
-/// nonce cap; the SDK `Peer` (rather than `SessionManager` itself) admits
-/// handshakes through its 1,024-session LRU cap.
+/// to bound its lifetime unless a host explicitly configures a finite TTL via
+/// [`crate::server::AuthSocketServer::set_session_idle_ttl`]. Keeping this
+/// separate from the SDK default is essential: HTTP and shared-peer callers
+/// still need idle expiry to evict detached sessions. Replay state remains
+/// bounded by the SDK's per-session nonce cap; the SDK `Peer` (rather than
+/// `SessionManager` itself) admits handshakes through its 1,024-session LRU
+/// cap.
 #[cfg(feature = "server")]
 const CONNECTION_LIFETIME_SESSION_IDLE_TTL_MS: u64 = u64::MAX;
 
 #[cfg(feature = "server")]
-fn connection_lifetime_session_manager() -> SessionManager {
-    SessionManager::with_config(
-        CONNECTION_LIFETIME_SESSION_IDLE_TTL_MS,
-        DEFAULT_SEEN_NONCE_CAP,
-    )
+fn server_session_manager(idle_ttl: Option<Duration>) -> SessionManager {
+    let ttl_ms = match idle_ttl {
+        Some(ttl) => u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1),
+        None => CONNECTION_LIFETIME_SESSION_IDLE_TTL_MS,
+    };
+    SessionManager::with_config(ttl_ms, DEFAULT_SEEN_NONCE_CAP)
 }
 
 /// A verified application event decoded from a BRC-103 general message.
@@ -94,6 +104,10 @@ pub struct PeerPumpReceivers {
     /// Absent on a client-side `PeerHandle`, which has no connection registry.
     #[cfg(feature = "server")]
     pub(crate) connection_id: Option<crate::server::ConnectionId>,
+    /// Server-side single-dispatch channel for deferred events released by
+    /// async certificate authorization (eliminates C-2 concurrent-sink races).
+    #[cfg(feature = "server")]
+    pub(crate) released_events: Option<mpsc::UnboundedReceiver<Vec<VerifiedEvent>>>,
 }
 
 #[cfg(feature = "server")]
@@ -133,7 +147,7 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
     pub fn new(wallet: W) -> Self {
         #[cfg(feature = "server")]
         {
-            Self::build(wallet, None, false)
+            Self::build(wallet, None, false, None, None)
         }
         #[cfg(not(feature = "server"))]
         {
@@ -141,31 +155,34 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
         }
     }
 
-    /// Internal server construction path.
+    /// Internal server construction path with optional idle TTL and error hook.
     ///
-    /// The server owns this handle for exactly one Socket.IO connection. Its
-    /// session store therefore lives until that connection is removed, rather
-    /// than applying the SDK's process-wide idle-session policy. This must not
-    /// be used for client or shared-peer handles.
+    /// The server owns this handle for exactly one Socket.IO connection. By
+    /// default (`idle_ttl == None`) its session store lives until that
+    /// connection is removed; hosts may also set a finite idle TTL (e.g. 24h)
+    /// via [`crate::server::AuthSocketServer::set_session_idle_ttl`].
     #[cfg(feature = "server")]
-    pub(crate) fn new_for_server(wallet: W, requested: Option<RequestedCertificateSet>) -> Self {
-        Self::build(wallet, requested, true)
+    pub(crate) fn new_for_server(
+        wallet: W,
+        requested: Option<RequestedCertificateSet>,
+        idle_ttl: Option<Duration>,
+        on_peer_error: Option<PeerErrorCallback>,
+    ) -> Self {
+        Self::build(wallet, requested, true, idle_ttl, on_peer_error)
     }
 
     fn build(
         wallet: W,
         #[cfg(feature = "server")] requested: Option<RequestedCertificateSet>,
         #[cfg(feature = "server")] server_connection_owned: bool,
+        #[cfg(feature = "server")] idle_ttl: Option<Duration>,
+        #[cfg(feature = "server")] on_peer_error: Option<PeerErrorCallback>,
     ) -> Self {
         let (transport, incoming_tx, outgoing_rx) = ChannelTransport::new();
         let transport = Arc::new(transport);
         #[cfg(feature = "server")]
         let peer = if server_connection_owned {
-            Peer::with_session_manager(
-                wallet,
-                transport.clone(),
-                connection_lifetime_session_manager(),
-            )
+            Peer::with_session_manager(wallet, transport.clone(), server_session_manager(idle_ttl))
         } else {
             Peer::new(wallet, transport.clone())
         };
@@ -205,6 +222,10 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
                     error = %background.error,
                     "authsocket: background peer dispatch failed"
                 );
+                #[cfg(feature = "server")]
+                if let Some(cb) = &on_peer_error {
+                    cb(background.message_type, background.error.to_string());
+                }
             }
         });
         Self {
@@ -215,6 +236,25 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
             #[cfg(feature = "server")]
             certificate_io: Mutex::new(()),
         }
+    }
+
+    /// Sign an application event for an **already-authenticated** session and
+    /// return the `AuthMessage`s to `emit`, enforcing `max_bytes` and TS/Go
+    /// envelope validation.
+    pub async fn emit_existing_checked(
+        &self,
+        identity_key: &str,
+        event_name: &str,
+        data: &Value,
+        max_bytes: usize,
+    ) -> Result<Vec<AuthMessage>, AuthError> {
+        let payload = encode_event_checked(event_name, data, max_bytes)
+            .map_err(|e| AuthError::SerializationError(e.to_string()))?;
+        let msg = self
+            .peer
+            .create_general_message(identity_key, payload)
+            .await?;
+        Ok(vec![msg])
     }
 
     /// Sign an application event for an **already-authenticated** session and
@@ -229,12 +269,13 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
         event_name: &str,
         data: &Value,
     ) -> Result<Vec<AuthMessage>, AuthError> {
-        let payload = encode_event(event_name, data);
-        let msg = self
-            .peer
-            .create_general_message(identity_key, payload)
-            .await?;
-        Ok(vec![msg])
+        self.emit_existing_checked(
+            identity_key,
+            event_name,
+            data,
+            DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+        )
+        .await
     }
 
     /// Direct access to the owned, internally synchronized `Peer`.
@@ -301,20 +342,27 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
     /// Take-once, and **mandatory**: `PeerHandle` has no other way to surface
     /// outbound frames or verified events, and an un-pumped handle wedges once
     /// the transport's bounded outbound channel fills. Returns `None` on a
-    /// second call.
+    /// second call, and never drops one receiver if the other is absent (B-6).
     ///
     /// Available to client consumers as well as server ones. `mpc-enterprise-
     /// wallet` drives a client-side wallet lane through `PeerHandle` directly,
     /// so gating this on the `server` feature leaves that configuration able to
     /// `feed` frames in with no way to get anything back.
     pub fn take_pump_receivers(&self) -> Option<PeerPumpReceivers> {
-        let outgoing = self.outgoing_rx.lock().take()?;
-        let general = self.general_rx.lock().take()?;
+        let mut outgoing_guard = self.outgoing_rx.lock();
+        let mut general_guard = self.general_rx.lock();
+        if outgoing_guard.is_none() || general_guard.is_none() {
+            return None;
+        }
+        let outgoing = outgoing_guard.take()?;
+        let general = general_guard.take()?;
         Some(PeerPumpReceivers {
             outgoing,
             general,
             #[cfg(feature = "server")]
             connection_id: None,
+            #[cfg(feature = "server")]
+            released_events: None,
         })
     }
 
@@ -355,17 +403,14 @@ mod tests {
 
     #[test]
     fn server_connection_session_manager_keeps_idle_sessions_and_replay_guard() {
-        let mut sessions = connection_lifetime_session_manager();
+        let mut sessions = server_session_manager(None);
         let session = authenticated_session();
         sessions.add_session(session);
         sessions.touch("connection-session", 1);
 
         assert!(
             sessions
-                .get_active_session(
-                    "connection-peer",
-                    1 + DEFAULT_SESSION_IDLE_TTL_MS + 1,
-                )
+                .get_active_session("connection-peer", 1 + DEFAULT_SESSION_IDLE_TTL_MS + 1)
                 .is_some(),
             "a server-owned session is owned by its live Socket.IO connection, not the SDK idle TTL",
         );
@@ -377,6 +422,28 @@ mod tests {
             sessions.mark_message_seen("connection-session", "message-nonce", 3),
             MarkSeen::Replay,
             "connection-lifetime sessions retain the SDK replay guard",
+        );
+    }
+
+    #[test]
+    fn server_session_manager_honors_explicit_finite_idle_ttl() {
+        let ttl = Duration::from_secs(24 * 60 * 60);
+        let mut sessions = server_session_manager(Some(ttl));
+        sessions.add_session(authenticated_session());
+        sessions.touch("connection-session", 1_000);
+
+        let ttl_ms = ttl.as_millis() as u64;
+        assert!(
+            sessions
+                .get_active_session("connection-peer", 1_000 + ttl_ms - 1)
+                .is_some(),
+            "session must remain active before the configured 24h TTL"
+        );
+        assert!(
+            sessions
+                .get_active_session("connection-peer", 1_000 + ttl_ms + 1)
+                .is_none(),
+            "session must expire once the configured finite idle TTL elapses"
         );
     }
 }

@@ -60,9 +60,15 @@ pub use peer_session::{PeerHandle, VerifiedEvent};
 /// the watchdog declares it dead.
 #[cfg(feature = "client")]
 pub use client::{
-    AuthSocketClientOptions, AUTHENTICATION_SUCCESS_TIMEOUT, KEEPALIVE_INTERVAL, READ_DEADLINE,
+    AuthSocketClientOptions, AUTHENTICATION_SUCCESS_TIMEOUT, KEEPALIVE_INTERVAL,
+    MAX_SOCKET_URL_LENGTH, READ_DEADLINE,
 };
-pub use wire::{room_id, split_room_id, AUTH_MESSAGE_EVENT};
+pub use wire::{
+    decode_event_checked, encode_event_checked, is_valid_identity_key, room_id, split_room_id,
+    try_encode_event, validate_event_name, WireError, AUTH_MESSAGE_EVENT,
+    DEFAULT_MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_DEPTH, MAX_EVENT_NAME_BYTES, MAX_EVENT_NODES,
+    RESERVED_EVENT_NAMES, UNSAFE_KEYS,
+};
 
 #[cfg(feature = "server")]
 pub mod server;
@@ -71,16 +77,25 @@ pub mod server_io;
 #[cfg(feature = "server")]
 pub use server::{
     AuthSocketServer, CertificateAuthorization, CertificateAuthorizationDecision, ConnectionId,
-    ConnectionPumpError, OnCertificatesRequested, SharedAuthSocketServer, VerifiedEventBatch,
-    VerifiedEventSink, VerifiedEventSinkFuture, CERTIFICATE_AUTHORIZATION_TIMEOUT,
-    MAX_DEFERRED_EVENTS, MAX_DEFERRED_EVENT_BYTES,
+    ConnectionLimits, ConnectionPumpError, IdentityAuthorizer, OnCertificatesRequested,
+    ServerErrorContext, ServerErrorHandler, ServerErrorPhase, SharedAuthSocketServer,
+    VerifiedEventBatch, VerifiedEventSink, VerifiedEventSinkFuture,
+    CERTIFICATE_AUTHORIZATION_TIMEOUT, DEFAULT_MAX_HANDSHAKES_PER_CONNECTION, MAX_DEFERRED_EVENTS,
+    MAX_DEFERRED_EVENT_BYTES,
 };
 #[cfg(feature = "server")]
 pub use server_io::{
-    attach, emit_signed_to_room, emit_signed_to_socket, send_certificate_response, AppDispatcher,
+    attach, attach_with_options, emit_signed_to_all, emit_signed_to_identity, emit_signed_to_room,
+    emit_signed_to_socket, emit_signed_to_socket_for, recommended_socket_io_builder,
+    send_certificate_response, AppDispatcher, AttachOptions,
+    RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES,
 };
 
 #[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "client")]
-pub use client::{AuthSocketClient, CertificateProvider, SocketIOTransport};
+pub use client::{
+    validate_socket_url, AuthSocketClient, CertificateProvider, ClientError, ClientErrorContext,
+    ClientErrorHandler, ClientErrorPhase, DisconnectHandler, EventHandler, FallbackHandler,
+    HandlerId, ServerCertificatesHandler, SocketIOTransport, VerifiedEventHandler,
+};

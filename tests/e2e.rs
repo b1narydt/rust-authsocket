@@ -479,6 +479,17 @@ async fn exported_server_certificate_response_reaches_awaited_client_listener() 
         ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
         Arc::new(SocketIOTransport::new(socket.clone(), auth_rx)),
     );
+    let mut peer_errors_rx = peer.on_error().expect("peer on_error receiver");
+    let peer_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let peer_errors_bg = peer_errors.clone();
+    let _error_drainer = tokio::spawn(async move {
+        while let Some(bg) = peer_errors_rx.recv().await {
+            peer_errors_bg
+                .lock()
+                .expect("peer_errors lock")
+                .push(format!("{:?}: {}", bg.message_type, bg.error));
+        }
+    });
     peer.set_certificates_to_request(membership_request(certifier_identity));
     let (certificate_tx, mut certificates) = mpsc::unbounded_channel();
     peer.listen_for_certificates_received(Arc::new(move |signer, batch| {
@@ -506,7 +517,10 @@ async fn exported_server_certificate_response_reaches_awaited_client_listener() 
     let (signer, batch) =
         tokio::time::timeout(std::time::Duration::from_secs(5), certificates.recv())
             .await
-            .expect("verified server certificate delivery")
+            .unwrap_or_else(|e| {
+                let errs = peer_errors.lock().expect("peer_errors lock").clone();
+                panic!("verified server certificate delivery: {e:?}; peer_errors={errs:?}");
+            })
             .expect("certificate channel");
     assert_eq!(signer, server_identity);
     assert_eq!(batch.len(), 1);
@@ -1063,6 +1077,439 @@ async fn join_foreign_room_is_rejected() {
         core.room_members(&foreign_room).is_empty(),
         "server must not record membership in a foreign room"
     );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn generic_mode_connects_and_exchanges_signed_events_without_authentication_success() {
+    let server_identity = identity_of(SERVER_KEY).await;
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let (layer, io) = SocketIo::new_layer();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    authsocket::attach_with_options(
+        &io,
+        core.clone(),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(TestDispatcher { seen: seen_tx }),
+        authsocket::AttachOptions::generic(),
+    );
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let mut opts = authsocket::AuthSocketClientOptions::generic();
+    opts.set_expected_server_identity_key(server_identity.clone());
+    let client = AuthSocketClient::connect_with_options(
+        &format!("http://{addr}"),
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+        opts,
+    )
+    .await
+    .expect("generic client must connect without authenticationSuccess");
+
+    assert_eq!(client.server_identity_key(), server_identity);
+
+    let (got_tx, mut got_rx) = mpsc::channel::<authsocket::VerifiedEvent>(1);
+    client
+        .on_verified(
+            "pong",
+            Arc::new(move |ev| {
+                let _ = got_tx.try_send(ev);
+            }),
+        )
+        .await;
+
+    client
+        .emit("ping", &json!({ "seq": 7 }))
+        .await
+        .expect("emit ping");
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+        .await
+        .expect("server ping timeout")
+        .expect("server ping");
+    assert_eq!(seen.sender, client_identity);
+    assert_eq!(seen.event_name, "ping");
+    assert_eq!(seen.data, json!({ "seq": 7 }));
+
+    let delivered =
+        authsocket::emit_signed_to_all(&io, &core, "pong", &json!({ "ok": true })).await;
+    assert_eq!(delivered, 1);
+
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(5), got_rx.recv())
+        .await
+        .expect("pong timeout")
+        .expect("pong");
+    assert_eq!(pong.sender, server_identity);
+    assert_eq!(pong.event_name, "pong");
+    assert_eq!(pong.data, json!({ "ok": true }));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn expected_server_identity_key_mismatch_fails_closed() {
+    let (url, _core, mut seen_rx) = boot_server().await;
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let wrong_expected = identity_of(CERTIFIER_KEY).await;
+
+    let mut opts = authsocket::AuthSocketClientOptions::default();
+    opts.set_expected_server_identity_key(wrong_expected);
+
+    let err = match AuthSocketClient::connect_with_options(
+        &url,
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+        opts,
+    )
+    .await
+    {
+        Ok(client) => {
+            let _ = client.disconnect().await;
+            panic!("connect must fail closed on expected_server_identity_key mismatch");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("server identity key mismatch"),
+        "unexpected error: {err}"
+    );
+    // No application event may have been sent to the imposter server.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), seen_rx.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn signed_failure_events_report_join_and_leave_failures_verbatim() {
+    let (url, _core, _seen_rx) = boot_server().await;
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let foreign_identity = identity_of(SERVER_KEY).await;
+
+    let client = AuthSocketClient::connect(
+        &url,
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+    )
+    .await
+    .expect("connect");
+
+    let (join_fail_tx, mut join_fail_rx) = mpsc::unbounded_channel::<Value>();
+    let (leave_fail_tx, mut leave_fail_rx) = mpsc::unbounded_channel::<Value>();
+    client
+        .on(
+            "joinFailed",
+            Arc::new(move |data| {
+                let _ = join_fail_tx.send(data);
+            }),
+        )
+        .await;
+    client
+        .on(
+            "leaveFailed",
+            Arc::new(move |data| {
+                let _ = leave_fail_tx.send(data);
+            }),
+        )
+        .await;
+
+    // Foreign room -> exact TS/atlas-relay reason.
+    client
+        .join_room(&format!("{foreign_identity}-inbox"))
+        .await
+        .expect("emit foreign joinRoom");
+    let foreign_err = tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
+        .await
+        .expect("joinFailed foreign timeout")
+        .expect("joinFailed foreign");
+    assert_eq!(
+        foreign_err,
+        json!({ "reason": "You may only join your own room" })
+    );
+
+    // Invalid empty room on joinRoom & leaveRoom -> exact TS/atlas-relay reason.
+    client
+        .emit("joinRoom", &json!(""))
+        .await
+        .expect("emit invalid joinRoom");
+    let invalid_join = tokio::time::timeout(std::time::Duration::from_secs(5), join_fail_rx.recv())
+        .await
+        .expect("joinFailed invalid timeout")
+        .expect("joinFailed invalid");
+    assert_eq!(invalid_join, json!({ "reason": "Invalid room ID" }));
+
+    client
+        .emit("leaveRoom", &json!(""))
+        .await
+        .expect("emit invalid leaveRoom");
+    let invalid_leave =
+        tokio::time::timeout(std::time::Duration::from_secs(5), leave_fail_rx.recv())
+            .await
+            .expect("leaveFailed invalid timeout")
+            .expect("leaveFailed invalid");
+    assert_eq!(invalid_leave, json!({ "reason": "Invalid room ID" }));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn identity_authorizer_and_connection_limits_enforce_admission_e2e() {
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let allowed = client_identity.clone();
+    core.set_identity_authorizer(Arc::new(move |id| id == allowed));
+    core.set_connection_limits(authsocket::ConnectionLimits {
+        max_total: 4,
+        max_per_identity: 1,
+    });
+    let (url, _core, _seen_rx) = boot_server_with_core(core.clone()).await;
+
+    // 1. Disallowed identity (CERTIFIER_KEY) is rejected before authenticationSuccess.
+    let mut opts = authsocket::AuthSocketClientOptions::default();
+    opts.set_authentication_success_timeout(std::time::Duration::from_secs(2));
+    let rejected = AuthSocketClient::connect_with_options(
+        &url,
+        &identity_of(CERTIFIER_KEY).await,
+        ProtoWallet::new(PrivateKey::from_hex(CERTIFIER_KEY).expect("key")),
+        opts.clone(),
+    )
+    .await;
+    assert!(rejected.is_err(), "disallowed identity must be rejected");
+
+    // 2. Allowed identity connects cleanly.
+    let first = AuthSocketClient::connect(
+        &url,
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("key")),
+    )
+    .await
+    .expect("first allowed connection succeeds");
+
+    // 3. Second connection for the same identity exceeds max_per_identity=1.
+    let second = AuthSocketClient::connect_with_options(
+        &url,
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("key")),
+        opts,
+    )
+    .await;
+    assert!(
+        second.is_err(),
+        "second connection for same identity must be rejected by max_per_identity=1"
+    );
+
+    first.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn client_multi_handler_once_off_disconnect_and_panic_containment() {
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let (layer, io) = SocketIo::new_layer();
+    let (seen_tx, _seen_rx) = mpsc::unbounded_channel();
+    attach(
+        &io,
+        core.clone(),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(TestDispatcher { seen: seen_tx }),
+    );
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let url = format!("http://{addr}");
+
+    let client = AuthSocketClient::connect(
+        &url,
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+    )
+    .await
+    .expect("connect");
+
+    let count_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_once = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<()>();
+
+    let ca = count_a.clone();
+    let ntx = notify_tx.clone();
+    let sub_a = client
+        .on_subscription(
+            "notice",
+            Arc::new(move |_| {
+                ca.fetch_add(1, Ordering::SeqCst);
+                let _ = ntx.send(());
+            }),
+        )
+        .await;
+    let cb = count_b.clone();
+    client
+        .on(
+            "notice",
+            Arc::new(move |_| {
+                cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .await;
+    let co = count_once.clone();
+    client
+        .once(
+            "notice",
+            Arc::new(move |_| {
+                co.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .await;
+
+    let (disc_tx, mut disc_rx) = mpsc::channel::<()>(1);
+    client
+        .on_disconnect(Arc::new(move || {
+            let _ = disc_tx.try_send(());
+        }))
+        .await;
+
+    // First emit triggers all three (sub_a, b, once).
+    assert_eq!(
+        authsocket::emit_signed_to_identity(&io, &core, &client_identity, "notice", &json!(1))
+            .await,
+        1
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), notify_rx.recv())
+        .await
+        .expect("first notice timeout");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(count_b.load(Ordering::SeqCst), 1);
+    assert_eq!(count_once.load(Ordering::SeqCst), 1);
+
+    // Unsubscribe sub_a; second emit triggers only b (once already removed itself).
+    assert!(client.off_subscription(sub_a).await);
+    let (b2_tx, mut b2_rx) = mpsc::channel::<()>(1);
+    client
+        .once(
+            "notice",
+            Arc::new(move |_| {
+                let _ = b2_tx.try_send(());
+            }),
+        )
+        .await;
+    assert_eq!(
+        authsocket::emit_signed_to_identity(&io, &core, &client_identity, "notice", &json!(2))
+            .await,
+        1
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), b2_rx.recv())
+        .await
+        .expect("second notice timeout");
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(count_b.load(Ordering::SeqCst), 2);
+    assert_eq!(count_once.load(Ordering::SeqCst), 1);
+
+    // A panicking handler must be contained and cleanly tear down the client
+    // (invoking on_disconnect and flipping is_connected() to false).
+    client
+        .on(
+            "explode",
+            Arc::new(|_| {
+                panic!("simulated client handler panic");
+            }),
+        )
+        .await;
+    assert_eq!(
+        authsocket::emit_signed_to_identity(&io, &core, &client_identity, "explode", &json!({}))
+            .await,
+        1
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), disc_rx.recv())
+        .await
+        .expect("on_disconnect must fire when a handler panics");
+    assert!(!client.is_connected());
+}
+
+#[tokio::test]
+async fn authsocket_client_observes_server_certificates_deterministically() {
+    let server_identity = identity_of(SERVER_KEY).await;
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let certifier_identity = identity_of(CERTIFIER_KEY).await;
+    let server_certificate =
+        membership_certificate(SERVER_KEY, CERTIFIER_KEY, &client_identity).await;
+
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let (layer, io) = SocketIo::new_layer();
+    let cb_core = core.clone();
+    let cb_io = io.clone();
+    core.listen_for_certificates_requested(Arc::new(move |sid, requester, _| {
+        let core = cb_core.clone();
+        let io = cb_io.clone();
+        let cert = server_certificate.clone();
+        tokio::spawn(async move {
+            let _ = send_certificate_response(&io, &core, &sid, &requester, vec![cert]).await;
+        });
+    }));
+    let (seen_tx, _seen_rx) = mpsc::unbounded_channel();
+    attach(
+        &io,
+        core,
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(TestDispatcher { seen: seen_tx }),
+    );
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let (cert_tx, mut cert_rx) = mpsc::unbounded_channel();
+    let mut opts = authsocket::AuthSocketClientOptions::default();
+    opts.set_requested_certificates(membership_request(certifier_identity));
+    opts.set_on_certificates_received(Arc::new(move |signer, certs| {
+        let _ = cert_tx.send((signer, certs));
+    }));
+
+    let client = AuthSocketClient::connect_with_options(
+        &format!("http://{addr}"),
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+        opts,
+    )
+    .await
+    .expect("connect with server certificate request");
+
+    let (signer, certs) = tokio::time::timeout(std::time::Duration::from_secs(5), cert_rx.recv())
+        .await
+        .expect("server certificate delivery timeout")
+        .expect("server certificate channel");
+    assert_eq!(signer, server_identity);
+    assert_eq!(certs.len(), 1);
 
     client.disconnect().await.expect("disconnect");
 }

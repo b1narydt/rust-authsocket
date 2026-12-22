@@ -28,16 +28,72 @@ use bsv::auth::types::AuthMessage;
 use bsv::wallet::interfaces::WalletInterface;
 use futures_util::FutureExt;
 use serde_json::Value;
-use socketioxide::extract::{Data, SocketRef};
-use socketioxide::SocketIo;
+use socketioxide::extract::{SocketRef, TryData};
+use socketioxide::{SocketIo, SocketIoBuilder};
 use tracing::{debug, error, info, warn};
 
 use crate::peer_session::{PeerPumpReceivers, VerifiedEvent};
-use crate::server::{AuthSocketServer, SharedAuthSocketServer, VerifiedEventSink};
+use crate::server::{
+    AuthSocketServer, ConnectionId, ServerErrorContext, ServerErrorPhase, SharedAuthSocketServer,
+    VerifiedEventSink,
+};
 use crate::wire::AUTH_MESSAGE_EVENT;
 
+/// Recommended Engine.IO `max_payload` size (4 MiB) for a `socketioxide`
+/// server carrying BRC-103 `AuthMessage` frames.
+///
+/// `socketioxide` defaults to a 100 KB Engine.IO payload cap. Because BRC-103
+/// `payload` and `signature` fields serialize as JSON `number[]` arrays (~3.5x
+/// expansion), 100 KB rejects application payloads larger than ~25 KB. Setting
+/// `max_payload` to 4 MiB comfortably fits the default 1 MiB
+/// (`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`) application payload cap.
+pub const RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Build a [`SocketIoBuilder`] preconfigured with
+/// [`RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES`] so 1 MiB application payloads
+/// encoded as JSON `number[]` are not rejected at the Engine.IO layer.
+pub fn recommended_socket_io_builder() -> SocketIoBuilder {
+    SocketIo::builder().max_payload(RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES)
+}
+
+/// Configuration for [`attach_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachOptions {
+    /// Handle the built-in MessageBox verbs (`authenticated`, `joinRoom`,
+    /// `leaveRoom`) inside the adapter. Set to `false` for generic upstream
+    /// `@bsv/authsocket` / `go-authsocket` servers where every verified event
+    /// goes directly to [`AppDispatcher`]. Default: `true`.
+    pub built_in_room_verbs: bool,
+    /// Emit signed TS-parity failure events (`authenticationFailed`,
+    /// `joinFailed`, `leaveFailed`) when built-in verbs or frame decoding fail
+    /// on an authenticated socket. Default: `true`.
+    pub emit_failure_events: bool,
+}
+
+impl Default for AttachOptions {
+    fn default() -> Self {
+        Self {
+            built_in_room_verbs: true,
+            emit_failure_events: true,
+        }
+    }
+}
+
+impl AttachOptions {
+    /// Generic BRC-103 mode: forwards all verified application events directly
+    /// to [`AppDispatcher`] without intercepting `authenticated`, `joinRoom`,
+    /// or `leaveRoom`.
+    pub fn generic() -> Self {
+        Self {
+            built_in_room_verbs: false,
+            emit_failure_events: true,
+        }
+    }
+}
+
 /// Consumer hook for verified application events the adapter does not handle
-/// itself (everything except `authenticated`/`joinRoom`/`leaveRoom`).
+/// itself (everything except `authenticated`/`joinRoom`/`leaveRoom` when
+/// [`AttachOptions::built_in_room_verbs`] is enabled).
 ///
 /// `event.sender` is the cryptographically verified sender key, and the
 /// socket's identity has already been recorded from it — so
@@ -53,24 +109,40 @@ pub trait AppDispatcher<W: WalletInterface + 'static>: Send + Sync {
     );
 }
 
-/// Attach the authsocket protocol to the root (`"/"`) namespace.
-///
-/// `wallet_factory` builds the per-connection server wallet (e.g. a
-/// `ProtoWallet` over the server private key). `dispatcher` receives verified
-/// app events. To require peer certificates, call
-/// [`AuthSocketServer::set_certificates_to_request`] and
-/// [`AuthSocketServer::set_certificate_authorizer`] on `server` before calling
-/// `attach` (along with any authorization-timeout override). These settings are
-/// snapshotted when this adapter adds each connection; changing them after
-/// `attach` can leave already-connected sockets on their original policy. The
-/// transport-agnostic core suppresses verified events (including `authenticated`)
-/// until acceptance; this adapter observes terminal rejection and disconnects
-/// the socket before any event can be dispatched.
+/// Attach the authsocket protocol to the root (`"/"`) namespace with default
+/// [`AttachOptions`] (built-in room verbs and signed failure events enabled).
 pub fn attach<W, F, D>(
     io: &SocketIo,
     server: SharedAuthSocketServer<W>,
     wallet_factory: F,
     dispatcher: Arc<D>,
+) where
+    W: WalletInterface + Send + Sync + 'static,
+    F: Fn() -> Result<W, String> + Send + Sync + 'static,
+    D: AppDispatcher<W> + ?Sized + 'static,
+{
+    attach_with_options(
+        io,
+        server,
+        wallet_factory,
+        dispatcher,
+        AttachOptions::default(),
+    );
+}
+
+/// Attach the authsocket protocol to the root (`"/"`) namespace with explicit
+/// [`AttachOptions`].
+///
+/// `wallet_factory` builds the per-connection server wallet (e.g. a
+/// `ProtoWallet` over the server private key). `dispatcher` receives verified
+/// app events. Configure certificate, identity, connection-limit, and timeout
+/// policies on `server` before calling `attach_with_options`.
+pub fn attach_with_options<W, F, D>(
+    io: &SocketIo,
+    server: SharedAuthSocketServer<W>,
+    wallet_factory: F,
+    dispatcher: Arc<D>,
+    options: AttachOptions,
 ) where
     W: WalletInterface + Send + Sync + 'static,
     F: Fn() -> Result<W, String> + Send + Sync + 'static,
@@ -83,15 +155,36 @@ pub fn attach<W, F, D>(
         let sid = socket.id.to_string();
         info!(sid = %sid, "authsocket: new Socket.IO connection");
 
-        // Register the BRC-103 session for this socket up front, so the first
-        // inbound frame always finds its PeerHandle.
-        let connection_id = match wallet_factory() {
-            Ok(wallet) => server.add_connection(&sid, wallet),
+        // Register the BRC-103 session for this socket up front, enforcing
+        // `ConnectionLimits::max_total` before allocating pump resources.
+        let wallet = match wallet_factory() {
+            Ok(wallet) => wallet,
             Err(e) => {
                 warn!(sid = %sid, error = %e, "authsocket: wallet factory failed — closing socket");
+                server.report_error(
+                    e,
+                    ServerErrorContext {
+                        phase: ServerErrorPhase::Connection,
+                        socket_id: Some(sid.clone()),
+                        event_name: None,
+                    },
+                );
                 socket.disconnect().ok();
                 return;
             }
+        };
+        let Some(connection_id) = server.try_add_connection(&sid, wallet) else {
+            warn!(sid = %sid, "authsocket: connection limit reached — closing socket");
+            server.report_error(
+                "total connection limit exceeded",
+                ServerErrorContext {
+                    phase: ServerErrorPhase::Connection,
+                    socket_id: Some(sid.clone()),
+                    event_name: None,
+                },
+            );
+            socket.disconnect().ok();
+            return;
         };
 
         let Some(receivers) = server.take_pump_receivers_for(&connection_id) else {
@@ -132,11 +225,21 @@ pub fn attach<W, F, D>(
                     &socket,
                     events,
                     dispatcher.as_ref(),
+                    options,
                 );
                 if let Err(payload) = AssertUnwindSafe(dispatch).catch_unwind().await {
-                    error!(sid = %sid, panic = %panic_message(payload.as_ref()),
+                    let msg = panic_message(payload.as_ref()).to_string();
+                    error!(sid = %sid, panic = %msg,
                         "authsocket: verified-event dispatcher panicked — closing connection");
                     if let Some(server) = server.upgrade() {
+                        server.report_error(
+                            format!("dispatcher panicked: {msg}"),
+                            ServerErrorContext {
+                                phase: ServerErrorPhase::Application,
+                                socket_id: Some(sid.to_string()),
+                                event_name: None,
+                            },
+                        );
                         if server.remove_connection_if_current(&connection_id) {
                             socket.disconnect().ok();
                         }
@@ -177,23 +280,38 @@ pub fn attach<W, F, D>(
 
         // --- authMessage (BRC-103 mutual auth + general message routing) ---
         //
-        // The ONLY inbound event the server acts on. Every application action
-        // (authenticate, join/leave a room, send a message) must arrive as a
-        // BRC-103-signed general message, which the Peer verifies before it
-        // reaches the dispatcher. Accepting raw Socket.IO events would be an
-        // authentication-bypass surface — a client could join another
-        // identity's room or send as someone else without proving its key.
+        // The ONLY inbound event the server acts on. Deserialize directly into
+        // `AuthMessage` via `TryData<AuthMessage>` without an intermediate
+        // `serde_json::Value` tree (avoids ~30x heap expansion on large frames).
         socket.on(
             AUTH_MESSAGE_EVENT,
-            move |socket: SocketRef, Data(data): Data<Value>| {
+            move |socket: SocketRef, TryData(incoming): TryData<AuthMessage>| {
                 let server = server_msg.clone();
                 let connection_id = connection_id_msg.clone();
                 async move {
                     let sid = socket.id.to_string();
-                    let incoming: AuthMessage = match serde_json::from_value(data) {
+                    let incoming = match incoming {
                         Ok(m) => m,
                         Err(e) => {
                             warn!(sid = %sid, error = %e, "authsocket: invalid authMessage payload");
+                            server.report_error(
+                                format!("invalid authMessage payload: {e}"),
+                                ServerErrorContext {
+                                    phase: ServerErrorPhase::Authentication,
+                                    socket_id: Some(sid),
+                                    event_name: Some(AUTH_MESSAGE_EVENT.to_string()),
+                                },
+                            );
+                            if options.emit_failure_events {
+                                emit_signed_to_socket_for(
+                                    &socket,
+                                    &server,
+                                    &connection_id,
+                                    "authenticationFailed",
+                                    &serde_json::json!({ "reason": "Invalid authMessage payload" }),
+                                )
+                                .await;
+                            }
                             return;
                         }
                     };
@@ -305,10 +423,11 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 async fn dispatch_admitted_events<W>(
     io: &SocketIo,
     server: &std::sync::Weak<AuthSocketServer<W>>,
-    connection_id: &crate::server::ConnectionId,
+    connection_id: &ConnectionId,
     socket: &SocketRef,
     events: Vec<VerifiedEvent>,
     dispatcher: &(impl AppDispatcher<W> + ?Sized),
+    options: AttachOptions,
 ) where
     W: WalletInterface + Send + Sync + 'static,
 {
@@ -323,15 +442,17 @@ async fn dispatch_admitted_events<W>(
             "authsocket: superseded verified-event batch dropped");
         return;
     }
-    if let Some(authorization) = server.certificate_authorization_for(connection_id) {
-        if let Some(reason) = authorization.rejection_reason() {
-            warn!(sid = %sid, reason = %reason,
-                "authsocket: certificate authorization rejected — closing socket");
-            if server.remove_connection_if_current(connection_id) {
-                socket.clone().disconnect().ok();
-            }
-            return;
+    if server.is_rejected_for(connection_id) {
+        let reason = server
+            .certificate_authorization_for(connection_id)
+            .and_then(|a| a.rejection_reason().map(str::to_string))
+            .unwrap_or_else(|| "connection rejected by policy".into());
+        warn!(sid = %sid, reason = %reason,
+            "authsocket: connection rejected — closing socket");
+        if server.remove_connection_if_current(connection_id) {
+            socket.clone().disconnect().ok();
         }
+        return;
     }
     for event in events {
         if !server.is_current_connection(connection_id) {
@@ -339,52 +460,68 @@ async fn dispatch_admitted_events<W>(
                 "authsocket: remaining superseded verified events dropped");
             return;
         }
-        handle_verified_event(io, &server, socket, sid, event, dispatcher).await;
+        handle_verified_event(
+            io,
+            &server,
+            connection_id,
+            socket,
+            sid,
+            event,
+            dispatcher,
+            options,
+        )
+        .await;
     }
 }
 
-/// Route one verified event: generic room verbs here, the rest to the consumer.
 /// The own-room rule: a socket may only ever be placed in `{identityKey}` or
 /// `{identityKey}-{messageBox}`.
-///
-/// Anchored on the `-` delimiter rather than a bare prefix test. A bare
-/// `room_id.starts_with(identity)` authorizes any room whose id merely BEGINS
-/// with the key — `{key}evil` passes — which is not the invariant the rest of
-/// the stack relies on when it decides that a room's name proves its owner.
-/// 66-hex compressed keys cannot prefix one another today, so this is defence
-/// in depth rather than a live hole; it is written this way because both
-/// downstream forks already deviate from upstream to enforce it, and a rule
-/// every consumer has to re-harden belongs in the crate.
-///
-/// Used by BOTH the `joinRoom` verb and the keepalive presence re-assert, so
-/// the two can never drift: a keepalive must never be able to place a socket
-/// somewhere `joinRoom` would have refused it.
 fn owns_room(identity: &str, room_id: &str) -> bool {
     !identity.is_empty() && (room_id == identity || room_id.starts_with(&format!("{identity}-")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_verified_event<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
+    connection_id: &ConnectionId,
     socket: &SocketRef,
     sid: &str,
     ev: VerifiedEvent,
     dispatcher: &(impl AppDispatcher<W> + ?Sized),
+    options: AttachOptions,
 ) where
     W: WalletInterface + Send + Sync + 'static,
 {
+    if !options.built_in_room_verbs {
+        dispatcher.dispatch(io, server, socket, ev).await;
+        return;
+    }
+
     match ev.event_name.as_str() {
         "authenticated" => {
             // Identity was recorded from the verified sender before dispatch.
             // Confirm with a signed authenticationSuccess (the authsocket
             // contract — never a raw event). Also serves as the keepalive
             // reply that refreshes the client's read deadline.
-            let identity = server.identity_key(sid).unwrap_or_default();
+            let Some(identity) = server.identity_key(sid) else {
+                warn!(sid = %sid, "authsocket: authenticated event without a verified identity");
+                if options.emit_failure_events {
+                    emit_signed_to_socket_for(
+                        socket,
+                        server,
+                        connection_id,
+                        "authenticationFailed",
+                        &serde_json::json!({ "reason": "Authentication failed" }),
+                    )
+                    .await;
+                }
+                return;
+            };
             // Presence self-heal: the keepalive carries the rooms the client
             // believes it belongs to; re-assert each membership (same own-room
-            // rule as joinRoom, and join_room is idempotent), so server-side
-            // routability can never silently rot while the socket is live —
-            // any skew heals within one keepalive interval.
+            // rule as joinRoom, and generation-pinned join_room_for is
+            // idempotent).
             if let Some(rooms) = ev.data.get("rooms").and_then(Value::as_array) {
                 for room_id in rooms.iter().filter_map(Value::as_str) {
                     if room_id.is_empty() {
@@ -395,12 +532,13 @@ async fn handle_verified_event<W>(
                             "authsocket: keepalive room re-assert rejected — identity mismatch");
                         continue;
                     }
-                    server.join_room(sid, room_id);
+                    server.join_room_for(connection_id, room_id);
                 }
             }
-            emit_signed_to_socket(
+            emit_signed_to_socket_for(
                 socket,
                 server,
+                connection_id,
                 "authenticationSuccess",
                 &serde_json::json!({ "status": "success", "identityKey": identity }),
             )
@@ -411,25 +549,44 @@ async fn handle_verified_event<W>(
             let room_id = ev.data.as_str().unwrap_or("").to_string();
             if room_id.is_empty() {
                 warn!(sid = %sid, "authsocket: joinRoom with empty room id");
+                if options.emit_failure_events {
+                    emit_signed_to_socket_for(
+                        socket,
+                        server,
+                        connection_id,
+                        "joinFailed",
+                        &serde_json::json!({ "reason": "Invalid room ID" }),
+                    )
+                    .await;
+                }
                 return;
             }
-            // A client may only join its OWN room ({identityKey}-{messageBox}).
-            // Fail closed: no verified identity -> no join. (`ev.sender` is that
-            // identity, but read it back from the server so the check can never
-            // drift from what emit_to_room will trust.)
             let admitted = server
                 .identity_key(sid)
                 .is_some_and(|key| owns_room(&key, &room_id));
             if !admitted {
                 warn!(sid = %sid, room = %room_id,
                     "authsocket: joinRoom rejected — identity mismatch");
+                if options.emit_failure_events {
+                    emit_signed_to_socket_for(
+                        socket,
+                        server,
+                        connection_id,
+                        "joinFailed",
+                        &serde_json::json!({ "reason": "You may only join your own room" }),
+                    )
+                    .await;
+                }
                 return;
             }
-            server.join_room(sid, &room_id);
+            if !server.join_room_for(connection_id, &room_id) {
+                return;
+            }
             debug!(sid = %sid, room = %room_id, "authsocket: joined room");
-            emit_signed_to_socket(
+            emit_signed_to_socket_for(
                 socket,
                 server,
+                connection_id,
                 "joinedRoom",
                 &serde_json::json!({ "roomId": room_id }),
             )
@@ -438,13 +595,24 @@ async fn handle_verified_event<W>(
         "leaveRoom" => {
             let room_id = ev.data.as_str().unwrap_or("").to_string();
             if room_id.is_empty() {
+                if options.emit_failure_events {
+                    emit_signed_to_socket_for(
+                        socket,
+                        server,
+                        connection_id,
+                        "leaveFailed",
+                        &serde_json::json!({ "reason": "Invalid room ID" }),
+                    )
+                    .await;
+                }
                 return;
             }
             server.leave_room(sid, &room_id);
             debug!(sid = %sid, room = %room_id, "authsocket: left room");
-            emit_signed_to_socket(
+            emit_signed_to_socket_for(
                 socket,
                 server,
+                connection_id,
                 "leftRoom",
                 &serde_json::json!({ "roomId": room_id }),
             )
@@ -456,17 +624,6 @@ async fn handle_verified_event<W>(
 
 /// Emit one signed frame as `"authMessage"` on `socket`. Returns `true` on a
 /// successful emit; a serialization failure is an emit failure.
-///
-/// The `AuthMessage` is serialized straight into the Socket.IO packet text.
-/// Converting it to a `serde_json::Value` first held every payload byte as a
-/// `Value::Number` (~32 bytes each), so one large frame briefly needed ~30x
-/// its size. The JSON is the same document either way; only key order
-/// differs: a `Value` (no `preserve_order`) sorts keys, direct serialization
-/// keeps the SDK's declaration and `IndexMap` order. That order is the one
-/// the SDK signs for `certificateRequest` / `certificateResponse` (their
-/// signatures cover `JSON.stringify` of `requestedCertificates` /
-/// `certificates`, which a TS peer recomputes from the parsed frame), so the
-/// wire now carries exactly the signed bytes. Nothing signs the envelope.
 fn emit_frame(socket: &SocketRef, sid: &str, msg: &AuthMessage) -> bool {
     match socket.emit(AUTH_MESSAGE_EVENT, msg) {
         Ok(()) => true,
@@ -500,14 +657,30 @@ where
     msgs.iter().all(|m| emit_frame(socket, &sid, m))
 }
 
+/// Generation-pinned variant of [`emit_signed_to_socket`]: refuses to sign or
+/// emit if `connection_id` has been removed or superseded.
+pub async fn emit_signed_to_socket_for<W>(
+    socket: &SocketRef,
+    server: &AuthSocketServer<W>,
+    connection_id: &ConnectionId,
+    event_name: &str,
+    data: &Value,
+) -> bool
+where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    let sid = connection_id.socket_id();
+    let msgs = server
+        .emit_to_socket_for(connection_id, event_name, data)
+        .await;
+    if msgs.is_empty() || !server.is_current_connection(connection_id) {
+        return false;
+    }
+    msgs.iter().all(|m| emit_frame(socket, sid, m))
+}
+
 /// Send a BRC-103 certificate response on `socket_id`. The connection pump
 /// emits the signed frame through the socketioxide namespace.
-///
-/// This is the response half for callbacks registered with
-/// [`AuthSocketServer::listen_for_certificates_requested`]. It returns `true`
-/// when the socket exists and the SDK queues a signed response for an existing
-/// authenticated session. Actual socket emission happens asynchronously in the
-/// connection pump, so this return value does not confirm wire delivery.
 pub async fn send_certificate_response<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
@@ -539,12 +712,31 @@ where
     }
 }
 
+fn emit_pairs_to_namespace(io: &SocketIo, pairs: &[(String, AuthMessage)], context: &str) -> usize {
+    let mut delivered = 0usize;
+    for (sid, msg) in pairs {
+        let socket = match sid.parse() {
+            Ok(id) => io.of("/").and_then(|ns| ns.get_socket(id)),
+            Err(e) => {
+                warn!(sid = %sid, error = %e,
+                    "authsocket: unparseable socket id in registry");
+                None
+            }
+        };
+        let Some(socket) = socket else { continue };
+        match socket.emit(AUTH_MESSAGE_EVENT, msg) {
+            Ok(()) => delivered += 1,
+            Err(e) => warn!(sid = %sid, target = %context, error = %e,
+                "authsocket: signed emit failed — recipient misses this live push"),
+        }
+    }
+    delivered
+}
+
 /// Sign an app event for every authenticated member of `room_id` and emit each
-/// frame over its socket (the `socket_id → io.get_socket().emit` sink).
+/// frame over its socket as soon as its signature completes (streaming fan-out).
 ///
 /// Returns the number of members the signed frame was successfully emitted to.
-/// Best-effort: failures are logged, and a non-empty room that delivers to
-/// zero members is logged at `warn` as a degradation signal.
 pub async fn emit_signed_to_room<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
@@ -556,28 +748,27 @@ where
     W: WalletInterface + Send + Sync + 'static,
 {
     let member_count = server.room_members(room_id).len();
-    let pairs = server.emit_to_room(room_id, event_name, data).await;
-
     let mut delivered = 0usize;
-    for (sid, msg) in &pairs {
-        let socket = match sid.parse() {
-            Ok(id) => io.of("/").and_then(|ns| ns.get_socket(id)),
-            Err(e) => {
-                warn!(sid = %sid, error = %e,
-                    "authsocket: unparseable socket id in room registry");
-                None
+    server
+        .emit_to_room_streaming(room_id, event_name, data, |sid, msgs| {
+            let socket = match sid.parse() {
+                Ok(id) => io.of("/").and_then(|ns| ns.get_socket(id)),
+                Err(e) => {
+                    warn!(sid = %sid, error = %e,
+                        "authsocket: unparseable socket id in room registry");
+                    None
+                }
+            };
+            let Some(socket) = socket else { return };
+            for msg in &msgs {
+                match socket.emit(AUTH_MESSAGE_EVENT, msg) {
+                    Ok(()) => delivered += 1,
+                    Err(e) => warn!(sid = %sid, room = %room_id, error = %e,
+                        "authsocket: room emit failed — recipient misses this live push"),
+                }
             }
-        };
-        let Some(socket) = socket else { continue };
-        // Count only successful emits — a full send buffer / mid-teardown
-        // socket must not be reported as delivered. Serialized directly, as
-        // `emit_frame` explains.
-        match socket.emit(AUTH_MESSAGE_EVENT, msg) {
-            Ok(()) => delivered += 1,
-            Err(e) => warn!(sid = %sid, room = %room_id, error = %e,
-                "authsocket: room emit failed — recipient misses this live push"),
-        }
-    }
+        })
+        .await;
 
     if member_count > 0 && delivered == 0 {
         warn!(room = %room_id, members = member_count,
@@ -585,6 +776,41 @@ where
     }
     debug!(room = %room_id, event = %event_name, delivered, "authsocket: signed broadcast to room");
     delivered
+}
+
+/// Sign and emit an app event to every authenticated socket belonging to
+/// `identity_key` (TS/Go `sendMessage` parity). Returns the count of frames
+/// successfully emitted.
+pub async fn emit_signed_to_identity<W>(
+    io: &SocketIo,
+    server: &AuthSocketServer<W>,
+    identity_key: &str,
+    event_name: &str,
+    data: &Value,
+) -> usize
+where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    let pairs = server
+        .emit_to_identity(identity_key, event_name, data)
+        .await;
+    emit_pairs_to_namespace(io, &pairs, identity_key)
+}
+
+/// Sign and emit an app event to every authenticated socket connected to the
+/// server (TS/Go `broadcast` parity). Returns the count of frames successfully
+/// emitted.
+pub async fn emit_signed_to_all<W>(
+    io: &SocketIo,
+    server: &AuthSocketServer<W>,
+    event_name: &str,
+    data: &Value,
+) -> usize
+where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    let pairs = server.emit_all(event_name, data).await;
+    emit_pairs_to_namespace(io, &pairs, "*")
 }
 
 #[cfg(test)]
