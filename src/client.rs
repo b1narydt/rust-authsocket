@@ -31,7 +31,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -47,6 +47,7 @@ use async_trait::async_trait;
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::error::AuthError;
 use bsv::auth::peer::Peer;
+use bsv::auth::session_manager::{SessionManager, DEFAULT_SESSION_IDLE_TTL_MS};
 use bsv::auth::transports::Transport;
 use bsv::auth::types::{AuthMessage, MessageType, RequestedCertificateSet};
 use bsv::wallet::interfaces::WalletInterface;
@@ -87,6 +88,39 @@ const LEGACY_AUTHENTICATION_SUCCESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum time to wait for the server's signed
 /// `authenticationSuccess` after the BRC-103 handshake.
 pub const AUTHENTICATION_SUCCESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default per-session seen-nonce cap for client `SessionManager` instances
+/// (M-2). Bounds replay-cache memory per socket to 4,096 nonces instead of
+/// `bsv-sdk`'s 10,000 default.
+pub const DEFAULT_CLIENT_SEEN_NONCE_CAP: usize = 4_096;
+
+/// Default number of outbound general messages sent on one BRC-103 session
+/// before proactively rotating to a fresh handshake session nonce (M-2).
+/// Comfortably below [`DEFAULT_CLIENT_SEEN_NONCE_CAP`] and the server default.
+pub const DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD: usize = 2_048;
+
+/// Default maximum wall-clock age of one BRC-103 session before proactively
+/// rotating on the next outbound send (M-2).
+pub const DEFAULT_SESSION_ROTATION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Compact a `HashMap` when its capacity has grown far above its current
+/// occupancy, using a 4x hysteresis threshold to avoid shrink/grow thrashing
+/// (M-6).
+fn maybe_shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let cap = map.capacity();
+    if cap > 64 && map.len().saturating_mul(4) < cap {
+        map.shrink_to(map.len().saturating_mul(2).max(32));
+    }
+}
+
+/// Compact a `HashSet` when its capacity has grown far above its current
+/// occupancy (M-6).
+fn maybe_shrink_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
+    let cap = set.capacity();
+    if cap > 64 && set.len().saturating_mul(4) < cap {
+        set.shrink_to(set.len().saturating_mul(2).max(32));
+    }
+}
 
 fn authentication_success_wait_budget(
     certificate_requested: bool,
@@ -144,6 +178,11 @@ pub struct AuthSocketClientOptions {
     on_error: Option<ClientErrorHandler>,
     requested_certificates: Option<RequestedCertificateSet>,
     on_certificates_received: Option<ServerCertificatesHandler>,
+    seen_nonce_cap: usize,
+    session_rotation_message_threshold: usize,
+    session_rotation_interval: Duration,
+    keepalive_interval: Duration,
+    read_deadline: Duration,
 }
 
 impl std::fmt::Debug for AuthSocketClientOptions {
@@ -172,6 +211,14 @@ impl std::fmt::Debug for AuthSocketClientOptions {
                 "has_on_certificates_received",
                 &self.on_certificates_received.is_some(),
             )
+            .field("seen_nonce_cap", &self.seen_nonce_cap)
+            .field(
+                "session_rotation_message_threshold",
+                &self.session_rotation_message_threshold,
+            )
+            .field("session_rotation_interval", &self.session_rotation_interval)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("read_deadline", &self.read_deadline)
             .finish()
     }
 }
@@ -187,6 +234,11 @@ impl Default for AuthSocketClientOptions {
             on_error: None,
             requested_certificates: None,
             on_certificates_received: None,
+            seen_nonce_cap: DEFAULT_CLIENT_SEEN_NONCE_CAP,
+            session_rotation_message_threshold: DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD,
+            session_rotation_interval: DEFAULT_SESSION_ROTATION_INTERVAL,
+            keepalive_interval: KEEPALIVE_INTERVAL,
+            read_deadline: READ_DEADLINE,
         }
     }
 }
@@ -293,6 +345,86 @@ impl AuthSocketClientOptions {
     /// Observe SDK-verified certificates returned by the server.
     pub fn set_on_certificates_received(&mut self, handler: ServerCertificatesHandler) {
         self.on_certificates_received = Some(handler);
+    }
+
+    /// Configure the per-session replay seen-nonce cap for the client's
+    /// `SessionManager` (default: [`DEFAULT_CLIENT_SEEN_NONCE_CAP`], M-2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cap == 0`.
+    pub fn set_seen_nonce_cap(&mut self, cap: usize) {
+        assert!(cap > 0, "seen_nonce_cap must be > 0");
+        self.seen_nonce_cap = cap;
+    }
+
+    /// Configured client seen-nonce cap.
+    #[must_use]
+    pub fn seen_nonce_cap(&self) -> usize {
+        self.seen_nonce_cap
+    }
+
+    /// Configure how many outbound messages are sent on one BRC-103 session
+    /// before proactively rotating to a fresh handshake session nonce (default:
+    /// [`DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD`], M-2). Set to `0` to
+    /// disable message-count rotation (reactive recovery on session expiry
+    /// remains active).
+    pub fn set_session_rotation_message_threshold(&mut self, threshold: usize) {
+        self.session_rotation_message_threshold = threshold;
+    }
+
+    /// Configured message-count rotation threshold (`0` disables proactive
+    /// message-count rotation).
+    #[must_use]
+    pub fn session_rotation_message_threshold(&self) -> usize {
+        self.session_rotation_message_threshold
+    }
+
+    /// Configure the maximum wall-clock age of one BRC-103 session before
+    /// proactively rotating on the next outbound send (default:
+    /// [`DEFAULT_SESSION_ROTATION_INTERVAL`], M-2). Set to `Duration::ZERO` to
+    /// disable time-based proactive rotation.
+    pub fn set_session_rotation_interval(&mut self, interval: Duration) {
+        self.session_rotation_interval = interval;
+    }
+
+    /// Configured session-rotation wall-clock interval.
+    #[must_use]
+    pub fn session_rotation_interval(&self) -> Duration {
+        self.session_rotation_interval
+    }
+
+    /// Override the keepalive probe cadence (default: [`KEEPALIVE_INTERVAL`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero.
+    pub fn set_keepalive_interval(&mut self, interval: Duration) {
+        assert!(!interval.is_zero(), "keepalive_interval must be non-zero");
+        self.keepalive_interval = interval;
+    }
+
+    /// Configured keepalive probe interval.
+    #[must_use]
+    pub fn keepalive_interval(&self) -> Duration {
+        self.keepalive_interval
+    }
+
+    /// Override the inbound read-deadline watchdog window (default:
+    /// [`READ_DEADLINE`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `deadline` is zero.
+    pub fn set_read_deadline(&mut self, deadline: Duration) {
+        assert!(!deadline.is_zero(), "read_deadline must be non-zero");
+        self.read_deadline = deadline;
+    }
+
+    /// Configured inbound read-deadline window.
+    #[must_use]
+    pub fn read_deadline(&self) -> Duration {
+        self.read_deadline
     }
 }
 
@@ -482,12 +614,20 @@ type HandlerMap = Arc<SyncMutex<HashMap<String, Vec<RegisteredHandler>>>>;
 type SharedDisconnectState = Arc<SyncMutex<DisconnectState>>;
 type AuthSuccessSender = Arc<SyncMutex<Option<oneshot::Sender<Result<(), String>>>>>;
 
-/// Type-erased BRC-103 signer pinned to the exact handshake session nonce.
+/// Type-erased BRC-103 signer pinned to the current handshake session nonce
+/// (with proactive + reactive session rotation, M-2).
 type Signer = Arc<
     dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<AuthMessage, String>> + Send>>
         + Send
         + Sync,
 >;
+
+/// Per-connection session rotation bookkeeping owned by the signer closure.
+struct SessionRotationState {
+    session_nonce: String,
+    messages_since_rotation: usize,
+    last_rotated_at: tokio::time::Instant,
+}
 
 fn report_client_error(
     on_error: &Option<ClientErrorHandler>,
@@ -563,62 +703,140 @@ fn fire_disconnect_once(state: &SharedDisconnectState, on_error: &Option<ClientE
     }
 }
 
-/// Drop guard inside `connect_inner` ensuring that any early error return OR
-/// caller-initiated future cancellation aborts every spawned task, stops the
-/// transport gate task, and tears down the Socket.IO connection cleanly.
-struct ConnectAbortGuard {
-    armed: bool,
+/// Unified, idempotent teardown controller shared by `ConnectAbortGuard`,
+/// `AuthSocketClient::disconnect`, `AuthSocketClient::drop`, the read-deadline
+/// watchdog, keepalive, dispatcher, and socket close handlers (M-1, M-7).
+///
+/// Background tasks hold only `Weak<ClientTeardown>` so teardown never forms
+/// an ownership cycle. Calling [`Self::terminate`] deregisters SDK `Peer`
+/// listeners, drops the `Signer` (releasing `Arc<Peer<W>>` immediately even if
+/// the caller still retains `AuthSocketClient`), closes the transport handshake
+/// gate (aborting the bridge task), aborts all tracked tasks and certificate
+/// provider tasks, frees map backing capacity, fires `on_disconnect` once, and
+/// closes the underlying Socket.IO client.
+struct ClientTeardown {
     client: SocketClient,
     connected: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
     transport_error: Arc<Notify>,
-    handshake_gate: Option<Arc<HandshakeGate>>,
-    tasks: Vec<JoinHandle<()>>,
+    handshake_gate: Arc<HandshakeGate>,
+    handlers: HandlerMap,
+    fallback: Arc<SyncMutex<Option<FallbackHandler>>>,
+    disconnect_state: SharedDisconnectState,
+    joined_rooms: Arc<SyncMutex<HashSet<String>>>,
+    signer: SyncMutex<Option<Signer>>,
+    peer_cleanup: SyncMutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+    tasks: SyncMutex<Vec<JoinHandle<()>>>,
+    provider_tasks: SyncMutex<Vec<tokio::task::AbortHandle>>,
+    on_error: Option<ClientErrorHandler>,
+    terminated: AtomicBool,
+}
+
+impl ClientTeardown {
+    fn set_peer_cleanup(&self, cleanup: Box<dyn FnOnce() + Send + Sync>) {
+        *self.peer_cleanup.lock() = Some(cleanup);
+    }
+
+    fn set_signer(&self, signer: Signer) {
+        *self.signer.lock() = Some(signer);
+    }
+
+    fn current_signer(&self) -> Option<Signer> {
+        self.signer.lock().clone()
+    }
+
+    fn push_task(&self, handle: JoinHandle<()>) {
+        let mut tasks = self.tasks.lock();
+        if self.terminated.load(Ordering::Acquire) {
+            handle.abort();
+            return;
+        }
+        tasks.push(handle);
+    }
+
+    fn push_provider_task(&self, handle: tokio::task::AbortHandle) {
+        let mut tasks = self.provider_tasks.lock();
+        tasks.retain(|h| !h.is_finished());
+        if self.terminated.load(Ordering::Acquire) || self.dead.load(Ordering::SeqCst) {
+            handle.abort();
+            return;
+        }
+        tasks.push(handle);
+    }
+
+    fn terminate(&self, spawn_socket_disconnect: bool) {
+        let first = !self.terminated.swap(true, Ordering::AcqRel);
+        self.dead.store(true, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
+        self.transport_error.notify_waiters();
+        self.handshake_gate.close();
+
+        if let Some(cleanup) = self.peer_cleanup.lock().take() {
+            cleanup();
+        }
+        let _dropped_signer = self.signer.lock().take();
+
+        {
+            let mut provider_tasks = self.provider_tasks.lock();
+            for handle in provider_tasks.drain(..) {
+                handle.abort();
+            }
+        }
+
+        if first && spawn_socket_disconnect {
+            let client = self.client.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = client.disconnect().await;
+                });
+            }
+        }
+
+        *self.handlers.lock() = HashMap::new();
+        *self.fallback.lock() = None;
+        *self.joined_rooms.lock() = HashSet::new();
+
+        fire_disconnect_once(&self.disconnect_state, &self.on_error);
+        self.disconnect_state.lock().handlers = Vec::new();
+
+        {
+            let mut tasks = self.tasks.lock();
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Drop guard inside `connect_inner` ensuring that any early error return OR
+/// caller-initiated future cancellation aborts every spawned task, deregisters
+/// SDK callbacks, stops the transport gate task, and tears down the Socket.IO
+/// connection cleanly.
+struct ConnectAbortGuard {
+    armed: bool,
+    teardown: Arc<ClientTeardown>,
 }
 
 impl ConnectAbortGuard {
-    fn new(
-        client: SocketClient,
-        connected: Arc<AtomicBool>,
-        dead: Arc<AtomicBool>,
-        transport_error: Arc<Notify>,
-    ) -> Self {
+    fn new(teardown: Arc<ClientTeardown>) -> Self {
         Self {
             armed: true,
-            client,
-            connected,
-            dead,
-            transport_error,
-            handshake_gate: None,
-            tasks: Vec::new(),
+            teardown,
         }
     }
 
-    fn set_handshake_gate(&mut self, gate: Arc<HandshakeGate>) {
-        self.handshake_gate = Some(gate);
+    fn push_task(&self, handle: JoinHandle<()>) {
+        self.teardown.push_task(handle);
     }
 
-    fn push_task(&mut self, handle: JoinHandle<()>) {
-        self.tasks.push(handle);
-    }
-
-    fn disarm(mut self) -> Vec<JoinHandle<()>> {
+    fn disarm(mut self) {
         self.armed = false;
-        std::mem::take(&mut self.tasks)
     }
 
     async fn abort_now(mut self) {
         self.armed = false;
-        self.dead.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
-        self.transport_error.notify_waiters();
-        if let Some(gate) = self.handshake_gate.as_ref() {
-            gate.close();
-        }
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-        let _ = self.client.disconnect().await;
+        self.teardown.terminate(false);
+        let _ = self.teardown.client.disconnect().await;
     }
 }
 
@@ -627,21 +845,7 @@ impl Drop for ConnectAbortGuard {
         if !self.armed {
             return;
         }
-        self.dead.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
-        self.transport_error.notify_waiters();
-        if let Some(gate) = self.handshake_gate.as_ref() {
-            gate.close();
-        }
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-        let client = self.client.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = client.disconnect().await;
-            });
-        }
+        self.teardown.terminate(true);
     }
 }
 
@@ -678,6 +882,7 @@ struct HandshakeGateState {
     pending_order: VecDeque<String>,
     completed: HashSet<String>,
     completed_order: VecDeque<String>,
+    bridge_task: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Default)]
@@ -687,12 +892,29 @@ struct HandshakeGate {
 }
 
 impl HandshakeGate {
+    fn set_bridge_task(&self, handle: tokio::task::AbortHandle) {
+        let mut state = self.state.lock();
+        if state.closed {
+            handle.abort();
+            return;
+        }
+        if let Some(prev) = state.bridge_task.replace(handle) {
+            prev.abort();
+        }
+    }
+
     fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
-        state.pending.clear();
-        state.pending_order.clear();
+        state.pending = HashMap::new();
+        state.pending_order = VecDeque::new();
+        state.completed = HashSet::new();
+        state.completed_order = VecDeque::new();
+        let bridge = state.bridge_task.take();
         drop(state);
+        if let Some(handle) = bridge {
+            handle.abort();
+        }
         self.notify.notify_waiters();
     }
 
@@ -773,7 +995,7 @@ impl HandshakeGate {
 
     fn expire_and_next_deadline(
         &self,
-        deferred: &[(String, AuthMessage)],
+        deferred: &[(String, Box<AuthMessage>)],
     ) -> Option<tokio::time::Instant> {
         let mut guard = self.state.lock();
         let state = &mut *guard;
@@ -788,10 +1010,24 @@ impl HandshakeGate {
     }
 }
 
+enum IncomingAuthRx {
+    Unboxed(mpsc::Receiver<AuthMessage>),
+    Boxed(mpsc::Receiver<Box<AuthMessage>>),
+}
+
+impl IncomingAuthRx {
+    async fn recv(&mut self) -> Option<Box<AuthMessage>> {
+        match self {
+            Self::Unboxed(rx) => rx.recv().await.map(Box::new),
+            Self::Boxed(rx) => rx.recv().await,
+        }
+    }
+}
+
 /// Socket.IO transport adapter implementing the SDK's `Transport` trait.
 pub struct SocketIOTransport {
     client: SocketClient,
-    incoming_rx: SyncMutex<Option<mpsc::Receiver<AuthMessage>>>,
+    incoming_rx: SyncMutex<Option<IncomingAuthRx>>,
     handshake_gate: Arc<HandshakeGate>,
 }
 
@@ -802,7 +1038,22 @@ impl SocketIOTransport {
     pub fn new(client: SocketClient, incoming_rx: mpsc::Receiver<AuthMessage>) -> Self {
         Self {
             client,
-            incoming_rx: SyncMutex::new(Some(incoming_rx)),
+            incoming_rx: SyncMutex::new(Some(IncomingAuthRx::Unboxed(incoming_rx))),
+            handshake_gate: Arc::new(HandshakeGate::default()),
+        }
+    }
+
+    /// Create a `SocketIOTransport` backed by a boxed `AuthMessage` channel so
+    /// idle bounded channel slots hold 8-byte pointers instead of inline
+    /// `AuthMessage` structs (M-5).
+    #[must_use]
+    pub(crate) fn new_boxed(
+        client: SocketClient,
+        incoming_rx: mpsc::Receiver<Box<AuthMessage>>,
+    ) -> Self {
+        Self {
+            client,
+            incoming_rx: SyncMutex::new(Some(IncomingAuthRx::Boxed(incoming_rx))),
             handshake_gate: Arc::new(HandshakeGate::default()),
         }
     }
@@ -848,8 +1099,8 @@ impl Transport for SocketIOTransport {
         };
         let (peer_tx, peer_rx) = mpsc::channel(MAX_PENDING_AUTH_MESSAGES);
         let gate = self.handshake_gate.clone();
-        tokio::spawn(async move {
-            let mut deferred: Vec<(String, AuthMessage)> = Vec::new();
+        let bridge_handle = tokio::spawn(async move {
+            let mut deferred: Vec<(String, Box<AuthMessage>)> = Vec::new();
             let mut incoming_open = true;
             loop {
                 // Register `notified` BEFORE checking `gate` state so a
@@ -869,7 +1120,7 @@ impl Transport for SocketIOTransport {
                     for (nonce, msg) in deferred.drain(..) {
                         if gate.is_pending(&nonce) {
                             remaining.push((nonce, msg));
-                        } else if peer_tx.send(msg).await.is_err() {
+                        } else if peer_tx.send(*msg).await.is_err() {
                             return;
                         }
                     }
@@ -902,7 +1153,7 @@ impl Transport for SocketIOTransport {
                                     if let Some(ref nonce) = msg.your_nonce {
                                         gate.mark_initial_response(nonce);
                                     }
-                                    if peer_tx.send(msg).await.is_err() {
+                                    if peer_tx.send(*msg).await.is_err() {
                                         break;
                                     }
                                 } else if matches!(
@@ -915,10 +1166,10 @@ impl Transport for SocketIOTransport {
                                             continue;
                                         }
                                     }
-                                    if peer_tx.send(msg).await.is_err() {
+                                    if peer_tx.send(*msg).await.is_err() {
                                         break;
                                     }
-                                } else if peer_tx.send(msg).await.is_err() {
+                                } else if peer_tx.send(*msg).await.is_err() {
                                     break;
                                 }
                             }
@@ -928,6 +1179,8 @@ impl Transport for SocketIOTransport {
                 }
             }
         });
+        self.handshake_gate
+            .set_bridge_task(bridge_handle.abort_handle());
         peer_rx
     }
 }
@@ -1005,8 +1258,9 @@ pub struct AuthSocketClient {
     /// Socket.IO client handle. `Client` is `Clone` (an `Arc` over the
     /// connection) and every emit takes `&self` — concurrent emits are safe.
     client: SocketClient,
-    /// Type-erased BRC-103 signer pinned to the handshake session nonce.
-    signer: Signer,
+    /// Unified teardown controller owning the signer (`Arc<Peer>`), listener
+    /// cleanup, background tasks, and tracked certificate-provider tasks.
+    teardown: Arc<ClientTeardown>,
     /// Exact-match handlers: event name → ordered list of callbacks.
     handlers: HandlerMap,
     next_handler_id: AtomicU64,
@@ -1024,34 +1278,18 @@ pub struct AuthSocketClient {
     dead: Arc<AtomicBool>,
     /// Monotonic millis of the last verified inbound frame.
     last_inbound_ms: Arc<AtomicU64>,
-    /// Shared waker for Socket.IO `error` callback and keepalive shutdown.
-    transport_error: Arc<Notify>,
-    /// Transport handshake-gate handle closed on `disconnect()` / `Drop` (P2-7).
-    handshake_gate: Arc<HandshakeGate>,
-    /// Spawned background task handles, aborted on `disconnect()` or `Drop`.
-    tasks: SyncMutex<Vec<JoinHandle<()>>>,
     /// Maximum encoded/decoded application payload size in bytes.
     max_event_payload_bytes: usize,
     on_error: Option<ClientErrorHandler>,
     /// The server's verified BRC-103 identity key pinned from the handshake.
     server_identity_key: String,
+    /// Number of BRC-103 session rotations completed after the initial handshake.
+    session_rotation_count: Arc<AtomicU64>,
 }
 
 impl Drop for AuthSocketClient {
     fn drop(&mut self) {
-        self.dead.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
-        self.transport_error.notify_waiters();
-        self.handshake_gate.close();
-        for task in self.tasks.get_mut().drain(..) {
-            task.abort();
-        }
-        let client = self.client.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = client.disconnect().await;
-            });
-        }
+        self.teardown.terminate(true);
     }
 }
 
@@ -1193,9 +1431,14 @@ impl AuthSocketClient {
         let certificate_requested = Arc::new(AtomicBool::new(false));
         let pinned_server_key: Arc<parking_lot::RwLock<Option<String>>> =
             Arc::new(parking_lot::RwLock::new(None));
+        let session_rotation_count = Arc::new(AtomicU64::new(0));
+        let teardown_slot: Arc<SyncMutex<Option<Weak<ClientTeardown>>>> =
+            Arc::new(SyncMutex::new(None));
 
         // Incoming BRC-103 authMessage events → SocketIOTransport → Peer.
-        let (auth_msg_tx, auth_msg_rx) = mpsc::channel(MAX_PENDING_AUTH_MESSAGES);
+        // Boxed so idle bounded channel slots hold 8-byte pointers (M-5).
+        let (auth_msg_tx, auth_msg_rx) =
+            mpsc::channel::<Box<AuthMessage>>(MAX_PENDING_AUTH_MESSAGES);
         // authenticationSuccess oneshot (fired by the dispatcher).
         let (auth_success_tx, auth_success_rx) = oneshot::channel::<Result<(), String>>();
         let auth_success_shared: AuthSuccessSender =
@@ -1216,6 +1459,7 @@ impl AuthSocketClient {
         let transport_error_close = transport_error.clone();
         let disconnect_state_close = disconnect_state.clone();
         let handshake_abort_close = handshake_abort_tx.clone();
+        let teardown_slot_close = teardown_slot.clone();
         let on_error_close = options.on_error.clone();
         let on_error_auth = options.on_error.clone();
         let on_error_transport = options.on_error.clone();
@@ -1233,6 +1477,7 @@ impl AuthSocketClient {
         let transport_error_auth = transport_error.clone();
         let disconnect_state_auth = disconnect_state.clone();
         let handshake_abort_auth = handshake_abort_tx.clone();
+        let teardown_slot_auth = teardown_slot.clone();
 
         let client = ClientBuilder::new(&normalized_url)
             .on(AUTH_MESSAGE_EVENT, move |payload, socket| {
@@ -1245,6 +1490,7 @@ impl AuthSocketClient {
                 let transport_error = transport_error_auth.clone();
                 let disconnect_state = disconnect_state_auth.clone();
                 let handshake_abort = handshake_abort_auth.clone();
+                let teardown_slot = teardown_slot_auth.clone();
                 let on_error = on_error_auth.clone();
                 async move {
                     let Some(msg) = parse_auth_message_from_payload_owned(payload) else {
@@ -1266,7 +1512,12 @@ impl AuthSocketClient {
                             let _ = tx.send(Err(reason.clone()));
                         }
                         trip_handshake_abort(&handshake_abort, reason);
-                        fire_disconnect_once(&disconnect_state, &on_error);
+                        let td = teardown_slot.lock().as_ref().and_then(Weak::upgrade);
+                        if let Some(td) = td {
+                            td.terminate(false);
+                        } else {
+                            fire_disconnect_once(&disconnect_state, &on_error);
+                        }
                         let _ = socket.disconnect().await;
                         return;
                     };
@@ -1327,7 +1578,7 @@ impl AuthSocketClient {
                     // P1-2: Bounded non-blocking enqueue with a short yield
                     // grace; fail closed on sustained saturation rather than
                     // silently dropping frames or stalling the socket reader.
-                    let mut pending = msg;
+                    let mut pending = Box::new(msg);
                     let mut retries = 0u8;
                     loop {
                         match tx.try_send(pending) {
@@ -1354,7 +1605,12 @@ impl AuthSocketClient {
                                         let _ = tx.send(Err(reason.clone()));
                                     }
                                     trip_handshake_abort(&handshake_abort, reason);
-                                    fire_disconnect_once(&disconnect_state, &on_error);
+                                    let td = teardown_slot.lock().as_ref().and_then(Weak::upgrade);
+                                    if let Some(td) = td {
+                                        td.terminate(false);
+                                    } else {
+                                        fire_disconnect_once(&disconnect_state, &on_error);
+                                    }
                                     let _ = socket.disconnect().await;
                                     return;
                                 }
@@ -1384,6 +1640,7 @@ impl AuthSocketClient {
                 let transport_error = transport_error_close.clone();
                 let disconnect_state = disconnect_state_close.clone();
                 let handshake_abort = handshake_abort_close.clone();
+                let teardown_slot = teardown_slot_close.clone();
                 let on_error = on_error_close.clone();
                 async move {
                     dead.store(true, Ordering::SeqCst);
@@ -1398,7 +1655,12 @@ impl AuthSocketClient {
                         &handshake_abort,
                         "socket closed before handshake completed".to_string(),
                     );
-                    fire_disconnect_once(&disconnect_state, &on_error);
+                    let td = teardown_slot.lock().as_ref().and_then(Weak::upgrade);
+                    if let Some(td) = td {
+                        td.terminate(false);
+                    } else {
+                        fire_disconnect_once(&disconnect_state, &on_error);
+                    }
                 }
                 .boxed()
             })
@@ -1424,19 +1686,38 @@ impl AuthSocketClient {
             .await
             .map_err(|e| ClientError::WebSocket(e.to_string()))?;
 
-        // Any failure or future cancellation from here on tears down the socket
-        // and aborts every spawned task cleanly.
-        let mut guard = ConnectAbortGuard::new(
-            client.clone(),
-            connected.clone(),
-            dead.clone(),
-            transport_error.clone(),
-        );
-
-        let transport = Arc::new(SocketIOTransport::new(client.clone(), auth_msg_rx));
+        let transport = Arc::new(SocketIOTransport::new_boxed(client.clone(), auth_msg_rx));
         let handshake_gate = transport.handshake_gate();
-        guard.set_handshake_gate(handshake_gate.clone());
-        let peer = Arc::new(Peer::new(wallet, transport.clone()));
+        let teardown = Arc::new(ClientTeardown {
+            client: client.clone(),
+            connected: connected.clone(),
+            dead: dead.clone(),
+            transport_error: transport_error.clone(),
+            handshake_gate: handshake_gate.clone(),
+            handlers: handlers.clone(),
+            fallback: fallback.clone(),
+            disconnect_state: disconnect_state.clone(),
+            joined_rooms: joined_rooms.clone(),
+            signer: SyncMutex::new(None),
+            peer_cleanup: SyncMutex::new(None),
+            tasks: SyncMutex::new(Vec::new()),
+            provider_tasks: SyncMutex::new(Vec::new()),
+            on_error: options.on_error.clone(),
+            terminated: AtomicBool::new(false),
+        });
+        *teardown_slot.lock() = Some(Arc::downgrade(&teardown));
+
+        // Any failure or future cancellation from here on tears down the socket,
+        // deregisters Peer listeners, and aborts every spawned task cleanly.
+        let guard = ConnectAbortGuard::new(teardown.clone());
+
+        let session_manager =
+            SessionManager::with_config(DEFAULT_SESSION_IDLE_TTL_MS, options.seen_nonce_cap);
+        let peer = Arc::new(Peer::with_session_manager(
+            wallet,
+            transport.clone(),
+            session_manager,
+        ));
 
         let expects_server_certificates = options
             .requested_certificates
@@ -1446,41 +1727,45 @@ impl AuthSocketClient {
             peer.set_certificates_to_request(requested);
         }
         let (server_certs_ready_tx, mut server_certs_ready_rx) = mpsc::channel::<()>(1);
-        if expects_server_certificates || options.on_certificates_received.is_some() {
+        let cert_received_cb_id = if expects_server_certificates
+            || options.on_certificates_received.is_some()
+        {
             let on_certs = options.on_certificates_received.clone();
             let on_error_cert = options.on_error.clone();
             let ready_tx = server_certs_ready_tx.clone();
             let last_inbound_cert = last_inbound_ms.clone();
-            peer.listen_for_certificates_received(Arc::new(move |sender_key, certs| {
-                let on_certs = on_certs.clone();
-                let on_error_cert = on_error_cert.clone();
-                let ready_tx = ready_tx.clone();
-                let last_inbound_cert = last_inbound_cert.clone();
-                Box::pin(async move {
-                    // P1-9: Cryptographically verified certificate batch proves
-                    // peer liveness.
-                    last_inbound_cert.store(now_ms(), Ordering::SeqCst);
-                    if let Some(on_certs) = on_certs {
-                        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            on_certs(sender_key, certs)
-                        })) {
-                            let msg = panic_payload_message(payload.as_ref()).to_string();
-                            tracing::error!(panic = %msg, "authsocket: on_certificates_received handler panicked");
-                            report_client_error(
-                                &on_error_cert,
-                                format!("on_certificates_received handler panicked: {msg}"),
-                                ClientErrorContext {
-                                    phase: ClientErrorPhase::Authentication,
-                                    event_name: None,
-                                },
-                            );
+            Some(peer.listen_for_certificates_received(Arc::new(move |sender_key, certs| {
+                    let on_certs = on_certs.clone();
+                    let on_error_cert = on_error_cert.clone();
+                    let ready_tx = ready_tx.clone();
+                    let last_inbound_cert = last_inbound_cert.clone();
+                    Box::pin(async move {
+                        // P1-9: Cryptographically verified certificate batch proves
+                        // peer liveness.
+                        last_inbound_cert.store(now_ms(), Ordering::SeqCst);
+                        if let Some(on_certs) = on_certs {
+                            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                on_certs(sender_key, certs)
+                            })) {
+                                let msg = panic_payload_message(payload.as_ref()).to_string();
+                                tracing::error!(panic = %msg, "authsocket: on_certificates_received handler panicked");
+                                report_client_error(
+                                    &on_error_cert,
+                                    format!("on_certificates_received handler panicked: {msg}"),
+                                    ClientErrorContext {
+                                        phase: ClientErrorPhase::Authentication,
+                                        event_name: None,
+                                    },
+                                );
+                            }
                         }
-                    }
-                    let _ = ready_tx.try_send(());
-                    Ok(())
-                })
-            }));
-        }
+                        let _ = ready_tx.try_send(());
+                        Ok(())
+                    })
+                })))
+        } else {
+            None
+        };
 
         // Drain and report the SDK error observer (P1-4: fast-fail handshake if
         // server certificate verification fails while we are awaiting certs).
@@ -1517,29 +1802,57 @@ impl AuthSocketClient {
         }));
 
         // Provider mode takes control of the SDK callback before the handshake.
+        // Capture ONLY `Weak<Peer>` and `Weak<ClientTeardown>` to break the
+        // `Peer -> callback -> Arc<Peer>` reference cycle (M-1), track spawned
+        // tasks for abort on disconnect/drop, and bound provider futures with
+        // `authentication_success_timeout` (M-7).
         let (certificate_result_tx, mut certificate_result_rx) = mpsc::channel(1);
-        if let Some(provider) = certificate_provider.clone() {
-            let peer_for_certificates = peer.clone();
+        let cert_requested_cb_id = if let Some(provider) = certificate_provider.clone() {
+            let weak_peer = Arc::downgrade(&peer);
+            let weak_teardown = Arc::downgrade(&teardown);
             let requested_flag = certificate_requested.clone();
             let on_error_provider = options.on_error.clone();
-            peer.listen_for_certificates_requested(Arc::new(move |verifier, requested| {
+            let provider_timeout = options.authentication_success_timeout;
+            Some(peer.listen_for_certificates_requested(Arc::new(move |verifier, requested| {
                 requested_flag.store(true, Ordering::SeqCst);
+                let Some(td) = weak_teardown.upgrade() else {
+                    return;
+                };
+                if td.dead.load(Ordering::SeqCst) {
+                    return;
+                }
                 let provider = provider.clone();
-                let peer = peer_for_certificates.clone();
+                let weak_peer = weak_peer.clone();
                 let result_tx = certificate_result_tx.clone();
                 let on_error_provider = on_error_provider.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     // P1-11: Isolate panics both in provider future creation
                     // and while polling the provider future so handshake never
-                    // hangs waiting on a panicked task.
-                    let provider_result = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        provider(verifier.clone(), requested)
-                    })) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res,
+                    // hangs waiting on a panicked task, and bound total
+                    // execution time with `provider_timeout` (M-7).
+                    let work = async {
+                        let provider_result = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            provider(verifier.clone(), requested)
+                        })) {
+                            Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                                Ok(res) => res,
+                                Err(payload) => {
+                                    let msg = panic_payload_message(payload.as_ref()).to_string();
+                                    tracing::error!(panic = %msg, "authsocket: certificate provider future panicked");
+                                    report_client_error(
+                                        &on_error_provider,
+                                        format!("certificate provider panicked: {msg}"),
+                                        ClientErrorContext {
+                                            phase: ClientErrorPhase::Authentication,
+                                            event_name: None,
+                                        },
+                                    );
+                                    Err(format!("certificate provider panicked: {msg}"))
+                                }
+                            },
                             Err(payload) => {
                                 let msg = panic_payload_message(payload.as_ref()).to_string();
-                                tracing::error!(panic = %msg, "authsocket: certificate provider future panicked");
+                                tracing::error!(panic = %msg, "authsocket: certificate provider panicked");
                                 report_client_error(
                                     &on_error_provider,
                                     format!("certificate provider panicked: {msg}"),
@@ -1550,30 +1863,58 @@ impl AuthSocketClient {
                                 );
                                 Err(format!("certificate provider panicked: {msg}"))
                             }
-                        },
-                        Err(payload) => {
-                            let msg = panic_payload_message(payload.as_ref()).to_string();
-                            tracing::error!(panic = %msg, "authsocket: certificate provider panicked");
+                        };
+                        match provider_result {
+                            Ok(certificates) => match weak_peer.upgrade() {
+                                Some(peer) => peer
+                                    .send_certificate_response(&verifier, certificates)
+                                    .await
+                                    .map_err(|error| error.to_string()),
+                                None => Err("peer dropped before certificate response could be sent".into()),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    };
+                    let result = match tokio::time::timeout(provider_timeout, work).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            let msg = format!(
+                                "certificate provider timed out after {}s",
+                                provider_timeout.as_secs_f64()
+                            );
+                            tracing::warn!("{msg}");
                             report_client_error(
                                 &on_error_provider,
-                                format!("certificate provider panicked: {msg}"),
+                                msg.clone(),
                                 ClientErrorContext {
                                     phase: ClientErrorPhase::Authentication,
                                     event_name: None,
                                 },
                             );
-                            Err(format!("certificate provider panicked: {msg}"))
+                            Err(msg)
                         }
                     };
-                    let result = match provider_result {
-                        Ok(certificates) => peer
-                            .send_certificate_response(&verifier, certificates)
-                            .await
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(error),
-                    };
-                    let _ = result_tx.send(result).await;
+                    let _ = result_tx.try_send(result);
                 });
+                td.push_provider_task(handle.abort_handle());
+            })))
+        } else {
+            None
+        };
+
+        // Register listener teardown immediately so even early handshake aborts
+        // deregister SDK callbacks cleanly (M-1).
+        {
+            let weak_peer = Arc::downgrade(&peer);
+            teardown.set_peer_cleanup(Box::new(move || {
+                if let Some(peer) = weak_peer.upgrade() {
+                    if let Some(id) = cert_received_cb_id {
+                        peer.stop_listening_for_certificates_received(id);
+                    }
+                    if let Some(id) = cert_requested_cb_id {
+                        peer.stop_listening_for_certificates_requested(id);
+                    }
+                }
             }));
         }
 
@@ -1721,21 +2062,114 @@ impl AuthSocketClient {
             }
         }
 
-        // Type-erased signer pinned to the exact handshake `session_nonce`.
+        // Type-erased signer pinned to the current handshake `session_nonce`
+        // with proactive + reactive BRC-103 session rotation (M-2).
         let signer: Signer = {
             let peer_for_signer = peer.clone();
-            let nonce = session_nonce.clone();
+            let transport_for_signer = transport.clone();
+            let expected_server_key = server_identity_key.clone();
+            let rotation_state = Arc::new(SyncMutex::new(SessionRotationState {
+                session_nonce: session_nonce.clone(),
+                messages_since_rotation: 0,
+                last_rotated_at: tokio::time::Instant::now(),
+            }));
+            let rotate_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let rotation_threshold = options.session_rotation_message_threshold;
+            let rotation_interval = options.session_rotation_interval;
+            let rotate_timeout = options.authentication_success_timeout;
+            let last_inbound_for_signer = last_inbound_ms.clone();
+            let rotation_count_for_signer = session_rotation_count.clone();
             Arc::new(move |payload: Vec<u8>| {
                 let peer = peer_for_signer.clone();
-                let nonce = nonce.clone();
+                let transport = transport_for_signer.clone();
+                let expected_server_key = expected_server_key.clone();
+                let rotation_state = rotation_state.clone();
+                let rotate_lock = rotate_lock.clone();
+                let last_inbound = last_inbound_for_signer.clone();
+                let rotation_count = rotation_count_for_signer.clone();
                 Box::pin(async move {
-                    peer.create_general_message(&nonce, payload)
+                    let (mut nonce, needs_proactive) = {
+                        let st = rotation_state.lock();
+                        let msg_due = rotation_threshold > 0
+                            && st.messages_since_rotation >= rotation_threshold;
+                        let time_due = !rotation_interval.is_zero()
+                            && st.last_rotated_at.elapsed() >= rotation_interval;
+                        (st.session_nonce.clone(), msg_due || time_due)
+                    };
+                    let needs_reactive =
+                        !needs_proactive && peer.session_peer_identity_for(&nonce).await.is_none();
+
+                    if needs_proactive || needs_reactive {
+                        let _rot_guard = rotate_lock.lock().await;
+                        let (latest_nonce, still_proactive) = {
+                            let st = rotation_state.lock();
+                            let msg_due = rotation_threshold > 0
+                                && st.messages_since_rotation >= rotation_threshold;
+                            let time_due = !rotation_interval.is_zero()
+                                && st.last_rotated_at.elapsed() >= rotation_interval;
+                            (st.session_nonce.clone(), msg_due || time_due)
+                        };
+                        let still_reactive = !still_proactive
+                            && peer
+                                .session_peer_identity_for(&latest_nonce)
+                                .await
+                                .is_none();
+                        if still_proactive || still_reactive {
+                            let new_session = tokio::time::timeout(
+                                rotate_timeout,
+                                peer.get_authenticated_session(""),
+                            )
+                            .await
+                            .map_err(|_| {
+                                format!(
+                                    "BRC-103 session rotation timed out after {}s",
+                                    rotate_timeout.as_secs_f64()
+                                )
+                            })?
+                            .map_err(|e| format!("BRC-103 session rotation failed: {e}"))?;
+                            if new_session.peer_identity_key != expected_server_key {
+                                return Err(format!(
+                                    "server identity key changed during session rotation: expected {expected_server_key}, got {}",
+                                    new_session.peer_identity_key
+                                ));
+                            }
+                            last_inbound.store(now_ms(), Ordering::SeqCst);
+                            transport.notify_handshake_completed(&new_session.session_nonce);
+                            {
+                                let mut st = rotation_state.lock();
+                                st.session_nonce = new_session.session_nonce.clone();
+                                st.messages_since_rotation = 0;
+                                st.last_rotated_at = tokio::time::Instant::now();
+                            }
+                            rotation_count.fetch_add(1, Ordering::Relaxed);
+                            nonce = new_session.session_nonce;
+                        } else {
+                            nonce = latest_nonce;
+                        }
+                    }
+
+                    let signed = peer
+                        .create_general_message(&nonce, payload)
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?;
+                    {
+                        let mut st = rotation_state.lock();
+                        if st.session_nonce == nonce {
+                            st.messages_since_rotation =
+                                st.messages_since_rotation.saturating_add(1);
+                        }
+                    }
+                    Ok(signed)
                 })
                     as Pin<Box<dyn Future<Output = Result<AuthMessage, String>> + Send>>
             })
         };
+        // Store the signer on `teardown` so watchdog/close/disconnect/drop all
+        // release `Arc<Peer<W>>` immediately without waiting for `AuthSocketClient`
+        // to be dropped (M-1, M-7).
+        teardown.set_signer(signer.clone());
+        drop(peer);
+        drop(transport);
 
         // Start dispatcher BEFORE emitting `authenticated` so no reply can race.
         {
@@ -1743,15 +2177,12 @@ impl AuthSocketClient {
             let handlers = handlers.clone();
             let fallback = fallback.clone();
             let connected_for_dispatch = connected.clone();
-            let dead_for_dispatch = dead.clone();
             let last_inbound_for_dispatch = last_inbound_ms.clone();
             let expected_sender = server_identity_key.clone();
             let max_bytes = options.max_event_payload_bytes;
             let on_error_dispatch = options.on_error.clone();
-            let client_for_dispatch = client.clone();
-            let transport_error_dispatch = transport_error.clone();
-            let disconnect_state_dispatch = disconnect_state.clone();
             let handshake_abort_dispatch = handshake_abort_tx.clone();
+            let weak_teardown = Arc::downgrade(&teardown);
             let mut general_msg_rx = general_msg_rx;
             guard.push_task(tokio::spawn(async move {
                 loop {
@@ -1795,19 +2226,13 @@ impl AuthSocketClient {
                                                 event_name: None,
                                             },
                                         );
-                                        // Fail closed (P1-2).
-                                        dead_for_dispatch.store(true, Ordering::SeqCst);
-                                        connected_for_dispatch.store(false, Ordering::SeqCst);
-                                        transport_error_dispatch.notify_waiters();
                                         if let Some(tx) = auth_success_shared.lock().take() {
                                             let _ = tx.send(Err(reason.clone()));
                                         }
                                         trip_handshake_abort(&handshake_abort_dispatch, reason);
-                                        fire_disconnect_once(
-                                            &disconnect_state_dispatch,
-                                            &on_error_dispatch,
-                                        );
-                                        let _ = client_for_dispatch.disconnect().await;
+                                        if let Some(td) = weak_teardown.upgrade() {
+                                            td.terminate(true);
+                                        }
                                         break;
                                     }
                                 };
@@ -1840,6 +2265,7 @@ impl AuthSocketClient {
                                     entries.retain(|e| !e.once);
                                     if entries.is_empty() {
                                         map.remove(&event_name);
+                                        maybe_shrink_map(&mut map);
                                     }
                                     callbacks
                                 } else {
@@ -1903,25 +2329,17 @@ impl AuthSocketClient {
                                         event_name: Some(event_name),
                                     },
                                 );
-                                dead_for_dispatch.store(true, Ordering::SeqCst);
-                                connected_for_dispatch.store(false, Ordering::SeqCst);
-                                transport_error_dispatch.notify_waiters();
                                 if let Some(tx) = auth_success_shared.lock().take() {
                                     let _ = tx.send(Err(reason.clone()));
                                 }
                                 trip_handshake_abort(&handshake_abort_dispatch, reason);
-                                fire_disconnect_once(
-                                    &disconnect_state_dispatch,
-                                    &on_error_dispatch,
-                                );
-                                let _ = client_for_dispatch.disconnect().await;
+                                if let Some(td) = weak_teardown.upgrade() {
+                                    td.terminate(true);
+                                }
                                 break;
                             }
                         }
                         None => {
-                            dead_for_dispatch.store(true, Ordering::SeqCst);
-                            connected_for_dispatch.store(false, Ordering::SeqCst);
-                            transport_error_dispatch.notify_waiters();
                             if let Some(tx) = auth_success_shared.lock().take() {
                                 let _ = tx.send(Err(
                                     "general message channel closed before authenticationSuccess"
@@ -1932,7 +2350,9 @@ impl AuthSocketClient {
                                 &handshake_abort_dispatch,
                                 "general message channel closed".to_string(),
                             );
-                            fire_disconnect_once(&disconnect_state_dispatch, &on_error_dispatch);
+                            if let Some(td) = weak_teardown.upgrade() {
+                                td.terminate(true);
+                            }
                             break;
                         }
                     }
@@ -1969,21 +2389,21 @@ impl AuthSocketClient {
                 guard.abort_now().await;
                 return Err(ClientError::Handshake(e));
             }
+            drop(signer);
 
             // Keepalive task.
             {
-                let keepalive_signer = signer.clone();
                 let keepalive_client = client.clone();
                 let identity_for_keepalive = identity_key.to_string();
                 let connected_for_keepalive = connected.clone();
                 let dead_for_keepalive = dead.clone();
                 let rooms_for_keepalive = joined_rooms.clone();
                 let transport_error_keepalive = transport_error.clone();
-                let disconnect_state_ka = disconnect_state.clone();
-                let on_error_ka = options.on_error.clone();
+                let weak_teardown = Arc::downgrade(&teardown);
                 let max_bytes_ka = options.max_event_payload_bytes;
+                let keepalive_interval = options.keepalive_interval;
                 guard.push_task(tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(KEEPALIVE_INTERVAL);
+                    let mut interval = tokio::time::interval(keepalive_interval);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval.tick().await;
                     loop {
@@ -1997,6 +2417,12 @@ impl AuthSocketClient {
                         if !connected_for_keepalive.load(Ordering::SeqCst) {
                             continue;
                         }
+                        let Some(td) = weak_teardown.upgrade() else {
+                            break;
+                        };
+                        let Some(keepalive_signer) = td.current_signer() else {
+                            break;
+                        };
                         let rooms: Vec<String> = {
                             let guard = rooms_for_keepalive.lock();
                             guard.iter().cloned().collect()
@@ -2006,24 +2432,18 @@ impl AuthSocketClient {
                             &json!({ "identityKey": identity_for_keepalive, "rooms": rooms }),
                             max_bytes_ka,
                         ) else {
-                            dead_for_keepalive.store(true, Ordering::SeqCst);
-                            connected_for_keepalive.store(false, Ordering::SeqCst);
-                            fire_disconnect_once(&disconnect_state_ka, &on_error_ka);
+                            td.terminate(true);
                             break;
                         };
                         match keepalive_signer(ping).await {
                             Ok(signed) => {
                                 if emit_auth_message(&keepalive_client, &signed).await.is_err() {
-                                    dead_for_keepalive.store(true, Ordering::SeqCst);
-                                    connected_for_keepalive.store(false, Ordering::SeqCst);
-                                    fire_disconnect_once(&disconnect_state_ka, &on_error_ka);
+                                    td.terminate(true);
                                     break;
                                 }
                             }
                             Err(_) => {
-                                dead_for_keepalive.store(true, Ordering::SeqCst);
-                                connected_for_keepalive.store(false, Ordering::SeqCst);
-                                fire_disconnect_once(&disconnect_state_ka, &on_error_ka);
+                                td.terminate(true);
                                 break;
                             }
                         }
@@ -2031,15 +2451,20 @@ impl AuthSocketClient {
                 }));
             }
 
-            // Watchdog task.
+            // Watchdog task: triggers full `ClientTeardown::terminate` on
+            // read-deadline expiry so half-open sockets never leak `Peer`,
+            // bridge tasks, or Socket.IO connections (M-7).
             {
                 let watchdog_last_inbound = last_inbound_ms.clone();
                 let watchdog_connected = connected.clone();
                 let watchdog_dead = dead.clone();
-                let disconnect_state_wd = disconnect_state.clone();
-                let on_error_wd = options.on_error.clone();
+                let weak_teardown = Arc::downgrade(&teardown);
+                let read_deadline = options.read_deadline;
+                let read_deadline_ms = read_deadline.as_millis() as u64;
+                let watchdog_tick =
+                    (read_deadline / 4).clamp(Duration::from_millis(20), WATCHDOG_TICK);
                 guard.push_task(tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(WATCHDOG_TICK);
+                    let mut tick = tokio::time::interval(watchdog_tick);
                     loop {
                         tick.tick().await;
                         if watchdog_dead.load(Ordering::SeqCst) {
@@ -2050,14 +2475,17 @@ impl AuthSocketClient {
                         }
                         let last = watchdog_last_inbound.load(Ordering::SeqCst);
                         let elapsed = now_ms().saturating_sub(last);
-                        if elapsed >= READ_DEADLINE.as_millis() as u64 {
-                            watchdog_dead.store(true, Ordering::SeqCst);
-                            watchdog_connected.store(false, Ordering::SeqCst);
+                        if elapsed >= read_deadline_ms {
                             tracing::warn!(
                                 elapsed_ms = elapsed,
                                 "authsocket: read deadline expired — socket declared half-open dead"
                             );
-                            fire_disconnect_once(&disconnect_state_wd, &on_error_wd);
+                            if let Some(td) = weak_teardown.upgrade() {
+                                td.terminate(true);
+                            } else {
+                                watchdog_dead.store(true, Ordering::SeqCst);
+                                watchdog_connected.store(false, Ordering::SeqCst);
+                            }
                             break;
                         }
                     }
@@ -2123,16 +2551,17 @@ impl AuthSocketClient {
                 }
             }
         } else {
+            drop(signer);
             // Pure BRC-103 generic mode: mutual authentication is already
             // complete once `get_authenticated_session` returned.
             connected.store(true, Ordering::SeqCst);
         }
 
-        let tasks = guard.disarm();
+        guard.disarm();
 
         Ok(Self {
             client,
-            signer,
+            teardown,
             handlers,
             next_handler_id: AtomicU64::new(1),
             fallback,
@@ -2141,12 +2570,10 @@ impl AuthSocketClient {
             connected,
             dead,
             last_inbound_ms,
-            transport_error,
-            handshake_gate,
-            tasks: SyncMutex::new(tasks),
             max_event_payload_bytes: options.max_event_payload_bytes,
             on_error: options.on_error,
             server_identity_key,
+            session_rotation_count,
         })
     }
 
@@ -2167,6 +2594,13 @@ impl AuthSocketClient {
     #[must_use]
     pub fn server_identity_key(&self) -> &str {
         &self.server_identity_key
+    }
+
+    /// Number of BRC-103 session rotations completed after the initial
+    /// handshake (M-2).
+    #[must_use]
+    pub fn session_rotation_count(&self) -> u64 {
+        self.session_rotation_count.load(Ordering::Relaxed)
     }
 
     /// Register an exact-match handler for a verified inbound event. Multiple
@@ -2230,7 +2664,10 @@ impl AuthSocketClient {
 
     /// Remove all exact-match handlers for `event_name`.
     pub async fn off(&self, event_name: &str) {
-        self.handlers.lock().remove(event_name);
+        let mut map = self.handlers.lock();
+        if map.remove(event_name).is_some() {
+            maybe_shrink_map(&mut map);
+        }
     }
 
     /// Remove one specific handler previously registered with
@@ -2247,6 +2684,9 @@ impl AuthSocketClient {
             }
             !entries.is_empty()
         });
+        if removed {
+            maybe_shrink_map(&mut map);
+        }
         removed
     }
 
@@ -2280,6 +2720,10 @@ impl AuthSocketClient {
         if self.dead.load(Ordering::SeqCst) {
             return Err(ClientError::WebSocket("socket is disconnected".into()));
         }
+        let signer = self
+            .teardown
+            .current_signer()
+            .ok_or_else(|| ClientError::WebSocket("socket is disconnected".into()))?;
         let payload = encode_event_checked(event_name, data, self.max_event_payload_bytes)
             .map_err(|e| {
                 report_client_error(
@@ -2292,7 +2736,7 @@ impl AuthSocketClient {
                 );
                 ClientError::WebSocket(e.to_string())
             })?;
-        let signed = (self.signer)(payload).await.map_err(|e| {
+        let signed = (signer)(payload).await.map_err(|e| {
             report_client_error(
                 &self.on_error,
                 e.clone(),
@@ -2304,10 +2748,6 @@ impl AuthSocketClient {
             ClientError::WebSocket(e)
         })?;
         if let Err(e) = emit_auth_message(&self.client, &signed).await {
-            self.dead.store(true, Ordering::SeqCst);
-            self.connected.store(false, Ordering::SeqCst);
-            self.transport_error.notify_waiters();
-            self.handshake_gate.close();
             report_client_error(
                 &self.on_error,
                 e.clone(),
@@ -2316,7 +2756,7 @@ impl AuthSocketClient {
                     event_name: Some(event_name.to_string()),
                 },
             );
-            fire_disconnect_once(&self.disconnect_state, &self.on_error);
+            self.teardown.terminate(true);
             return Err(ClientError::WebSocket(e));
         }
         Ok(())
@@ -2339,29 +2779,20 @@ impl AuthSocketClient {
     /// Leave a room. Local state is torn down unconditionally before the wire
     /// emit, so a dead socket cannot leave stale membership behind.
     pub async fn leave_room(&self, room_id: &str) -> Result<(), ClientError> {
-        self.joined_rooms.lock().remove(room_id);
+        {
+            let mut rooms = self.joined_rooms.lock();
+            if rooms.remove(room_id) {
+                maybe_shrink_set(&mut rooms);
+            }
+        }
         self.emit("leaveRoom", &json!(room_id)).await
     }
 
-    /// Disconnect, abort background tasks, and clear all handlers/state
-    /// (terminal — the death latch is set; this client can never report
-    /// connected again).
+    /// Disconnect, abort background tasks, deregister SDK callbacks, release
+    /// the peer/signer, and clear all handlers/state (terminal — the death
+    /// latch is set; this client can never report connected again).
     pub async fn disconnect(&self) -> Result<(), ClientError> {
-        self.dead.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
-        self.transport_error.notify_waiters();
-        self.handshake_gate.close();
-        {
-            let mut tasks = self.tasks.lock();
-            for task in tasks.drain(..) {
-                task.abort();
-            }
-        }
-        fire_disconnect_once(&self.disconnect_state, &self.on_error);
-        self.handlers.lock().clear();
-        *self.fallback.lock() = None;
-        self.disconnect_state.lock().handlers.clear();
-        self.joined_rooms.lock().clear();
+        self.teardown.terminate(false);
         self.client
             .disconnect()
             .await
@@ -2619,5 +3050,54 @@ mod tests {
         gate.close();
         assert!(gate.is_closed());
         assert!(!gate.is_pending("nonce-1"));
+    }
+
+    #[test]
+    fn client_map_and_set_compaction_reclaims_storm_capacity() {
+        let mut map: HashMap<String, usize> = HashMap::new();
+        let mut set: HashSet<String> = HashSet::new();
+        for i in 0..300 {
+            map.insert(format!("event-{i}"), i);
+            set.insert(format!("room-{i}"));
+        }
+        assert!(map.capacity() >= 300);
+        assert!(set.capacity() >= 300);
+
+        map.clear();
+        set.clear();
+        maybe_shrink_map(&mut map);
+        maybe_shrink_set(&mut set);
+
+        assert!(
+            map.capacity() <= 64,
+            "map did not compact: {}",
+            map.capacity()
+        );
+        assert!(
+            set.capacity() <= 64,
+            "set did not compact: {}",
+            set.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_gate_close_aborts_bridge_task_immediately() {
+        let gate = HandshakeGate::default();
+        let probe = Arc::new(());
+        let weak_probe = Arc::downgrade(&probe);
+        let handle = tokio::spawn(async move {
+            let _hold = probe;
+            std::future::pending::<()>().await;
+        });
+        gate.set_bridge_task(handle.abort_handle());
+        assert_eq!(weak_probe.strong_count(), 1);
+
+        gate.close();
+        let _ = handle.await;
+        assert_eq!(
+            weak_probe.strong_count(),
+            0,
+            "bridge task and captured state must drop immediately on HandshakeGate::close()"
+        );
     }
 }

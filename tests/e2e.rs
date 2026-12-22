@@ -221,7 +221,7 @@ async fn boot_handshake_only_server() -> String {
                 tokio::select! {
                     message = pump.outgoing.recv() => match message {
                         Some(message) => {
-                            let message = authsocket::PeerHandle::<ProtoWallet>::normalize_outbound(message);
+                            let message = authsocket::PeerHandle::<ProtoWallet>::normalize_outbound(*message);
                             // This deliberately certificate-free legacy harness
                             // never authorizes a certificate response, so it has
                             // no certificate signer to bind to the session. Real
@@ -1717,4 +1717,399 @@ async fn client_handshake_fails_fast_when_server_closes_socket() {
         elapsed < std::time::Duration::from_secs(5),
         "handshake must fast-fail on socket close instead of waiting 30s (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn e2e_drop_proof_client_and_server_release_peer_provider_handlers_and_dispatcher() {
+    struct ProbeDispatcher {
+        seen: mpsc::UnboundedSender<VerifiedEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl AppDispatcher<Arc<ProtoWallet>> for ProbeDispatcher {
+        async fn dispatch(
+            &self,
+            _io: &SocketIo,
+            server: &AuthSocketServer<Arc<ProtoWallet>>,
+            socket: &SocketRef,
+            event: VerifiedEvent,
+        ) {
+            let _ = self.seen.send(event.clone());
+            if event.event_name == "probePing" {
+                let _ = emit_signed_to_socket(socket, server, "probePong", &event.data).await;
+            }
+        }
+    }
+
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let certifier_identity = identity_of(CERTIFIER_KEY).await;
+
+    let server: SharedAuthSocketServer<Arc<ProtoWallet>> = Arc::new(AuthSocketServer::new());
+    let weak_server = Arc::downgrade(&server);
+    // Request certificates so the client CertificateProvider callback actually
+    // fires and exercises the M-1 Peer<->provider callback lifecycle.
+    server.set_certificates_to_request(membership_request(certifier_identity));
+    server.set_certificate_authorizer(|_, _| async { CertificateAuthorizationDecision::Accept });
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let dispatcher = Arc::new(ProbeDispatcher { seen: seen_tx });
+    let weak_dispatcher = Arc::downgrade(&dispatcher);
+
+    let server_wallet_probes: Arc<parking_lot::Mutex<Vec<std::sync::Weak<ProtoWallet>>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let probes_for_factory = server_wallet_probes.clone();
+
+    let (layer, io) = authsocket::recommended_socket_io_builder().build_layer();
+    attach(
+        &io,
+        Arc::clone(&server),
+        move || {
+            let w = Arc::new(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ));
+            probes_for_factory.lock().push(Arc::downgrade(&w));
+            Ok(w)
+        },
+        Arc::clone(&dispatcher),
+    );
+
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("serve");
+    });
+
+    // Client wallet wrapped in Arc so Weak::strong_count() == 0 directly proves
+    // Peer<Arc<ProtoWallet>> was dropped with zero leaked references.
+    let client_wallet = Arc::new(ProtoWallet::new(
+        PrivateKey::from_hex(CLIENT_KEY).expect("client key"),
+    ));
+    let weak_client_wallet = Arc::downgrade(&client_wallet);
+
+    let provider_probe = Arc::new(());
+    let weak_provider = Arc::downgrade(&provider_probe);
+    let provider: CertificateProvider = Arc::new(move |_, _| {
+        let _keep = Arc::clone(&provider_probe);
+        Box::pin(async move { Ok(Vec::new()) })
+    });
+
+    let client = AuthSocketClient::connect_with_certificate_provider_and_options(
+        &format!("http://{addr}"),
+        &client_identity,
+        client_wallet,
+        provider,
+        authsocket::AuthSocketClientOptions::default(),
+    )
+    .await
+    .expect("e2e connect with provider");
+
+    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel();
+    let handler_probe = Arc::new(());
+    let weak_handler = Arc::downgrade(&handler_probe);
+    client
+        .on(
+            "probePong",
+            Arc::new(move |data| {
+                let _keep = Arc::clone(&handler_probe);
+                let _ = pong_tx.send(data);
+            }),
+        )
+        .await;
+
+    let disc_probe = Arc::new(());
+    let weak_disc = Arc::downgrade(&disc_probe);
+    let disc_fired = Arc::new(AtomicBool::new(false));
+    let disc_fired_cb = disc_fired.clone();
+    client
+        .on_disconnect(Arc::new(move || {
+            let _keep = Arc::clone(&disc_probe);
+            disc_fired_cb.store(true, Ordering::SeqCst);
+        }))
+        .await;
+
+    // Verify full signed round-trip works before teardown.
+    client
+        .emit("probePing", &json!({ "ok": 1 }))
+        .await
+        .expect("emit probePing");
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+        .await
+        .expect("server dispatch")
+        .expect("seen event");
+    assert_eq!(seen.event_name, "probePing");
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(5), pong_rx.recv())
+        .await
+        .expect("client pong")
+        .expect("pong payload");
+    assert_eq!(pong["ok"], 1);
+
+    // Tear down client and drop it.
+    client.disconnect().await.expect("disconnect");
+    drop(client);
+
+    // Every client-side object (Peer/wallet, CertificateProvider, handlers) and
+    // the server's per-connection Connection/Peer/wallet must drop to 0 while
+    // the server is still running.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let server_conns_freed = {
+            let probes = server_wallet_probes.lock();
+            !probes.is_empty() && probes.iter().all(|w| w.strong_count() == 0)
+        };
+        if weak_client_wallet.strong_count() == 0
+            && weak_provider.strong_count() == 0
+            && weak_handler.strong_count() == 0
+            && weak_disc.strong_count() == 0
+            && server_conns_freed
+            && server.connection_count() == 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leaked refs after disconnect: client_wallet={}, provider={}, handler={}, disc={}, server_wallets={:?}, conns={}",
+            weak_client_wallet.strong_count(),
+            weak_provider.strong_count(),
+            weak_handler.strong_count(),
+            weak_disc.strong_count(),
+            server_wallet_probes
+                .lock()
+                .iter()
+                .map(std::sync::Weak::strong_count)
+                .collect::<Vec<_>>(),
+            server.connection_count()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Now shut down the HTTP/Socket.IO server and verify M-4: AuthSocketServer
+    // and AppDispatcher drop completely with zero SocketIo/Namespace cycles.
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(3), serve_handle)
+        .await
+        .expect("axum serve shutdown")
+        .expect("axum serve join");
+    drop(io);
+    drop(server);
+    drop(dispatcher);
+
+    let server_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (weak_server.strong_count() > 0 || weak_dispatcher.strong_count() > 0)
+        && tokio::time::Instant::now() < server_deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        weak_server.strong_count(),
+        0,
+        "AuthSocketServer leaked after server shutdown + drop"
+    );
+    assert_eq!(
+        weak_dispatcher.strong_count(),
+        0,
+        "AppDispatcher leaked after server shutdown + drop"
+    );
+}
+
+#[tokio::test]
+async fn e2e_session_rotation_sustains_traffic_past_small_seen_nonce_cap() {
+    struct EchoDispatcher;
+
+    #[async_trait::async_trait]
+    impl AppDispatcher<ProtoWallet> for EchoDispatcher {
+        async fn dispatch(
+            &self,
+            _io: &SocketIo,
+            server: &AuthSocketServer<ProtoWallet>,
+            socket: &SocketRef,
+            event: VerifiedEvent,
+        ) {
+            if event.event_name == "ping" {
+                let _ = emit_signed_to_socket(socket, server, "pong", &event.data).await;
+            }
+        }
+    }
+
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let server: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    server.set_seen_nonce_cap(16);
+    // Keep max_handshakes low (2) to prove legitimate post-auth rotation earns
+    // rotation credit and is not tripped by the handshake-flood cap.
+    server.set_max_handshakes_per_connection(2);
+
+    let (layer, io) = authsocket::recommended_socket_io_builder().build_layer();
+    attach(
+        &io,
+        Arc::clone(&server),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(EchoDispatcher),
+    );
+
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let mut opts = authsocket::AuthSocketClientOptions::default();
+    opts.set_seen_nonce_cap(16);
+    opts.set_session_rotation_message_threshold(8);
+
+    let client = AuthSocketClient::connect_with_options(
+        &format!("http://{addr}"),
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+        opts,
+    )
+    .await
+    .expect("connect");
+
+    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel();
+    client
+        .on(
+            "pong",
+            Arc::new(move |data| {
+                let _ = pong_tx.send(data);
+            }),
+        )
+        .await;
+
+    // Send 30 signed round-trips (> 16 seen_nonce_cap, triggering >= 3 rotations).
+    for seq in 0..30u64 {
+        client
+            .emit("ping", &json!({ "seq": seq }))
+            .await
+            .unwrap_or_else(|e| panic!("emit ping {seq} failed: {e}"));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), pong_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for pong {seq}"))
+            .expect("pong channel open");
+        assert_eq!(reply["seq"], seq);
+    }
+
+    assert!(
+        client.session_rotation_count() >= 3,
+        "expected >= 3 proactive BRC-103 session rotations across 30 messages (threshold 8), got {}",
+        client.session_rotation_count()
+    );
+    assert!(client.is_connected());
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn e2e_client_watchdog_expiry_performs_full_teardown_and_drops_peer() {
+    struct SilentAfterAuthDispatcher;
+
+    #[async_trait::async_trait]
+    impl AppDispatcher<ProtoWallet> for SilentAfterAuthDispatcher {
+        async fn dispatch(
+            &self,
+            _io: &SocketIo,
+            _server: &AuthSocketServer<ProtoWallet>,
+            _socket: &SocketRef,
+            _event: VerifiedEvent,
+        ) {
+        }
+    }
+
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let server: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let (layer, io) = authsocket::recommended_socket_io_builder().build_layer();
+    attach(
+        &io,
+        Arc::clone(&server),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(SilentAfterAuthDispatcher),
+    );
+
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client_wallet = Arc::new(ProtoWallet::new(
+        PrivateKey::from_hex(CLIENT_KEY).expect("client key"),
+    ));
+    let weak_client_wallet = Arc::downgrade(&client_wallet);
+
+    // Long keepalive so no ping wakes the server; short read deadline so the
+    // watchdog fires promptly while `client` remains in scope.
+    let mut opts = authsocket::AuthSocketClientOptions::default();
+    opts.set_keepalive_interval(std::time::Duration::from_secs(60));
+    opts.set_read_deadline(std::time::Duration::from_millis(250));
+
+    let client = AuthSocketClient::connect_with_options(
+        &format!("http://{addr}"),
+        &client_identity,
+        client_wallet,
+        opts,
+    )
+    .await
+    .expect("connect");
+
+    assert!(client.is_connected());
+    assert!(
+        weak_client_wallet.strong_count() >= 1,
+        "precondition: Peer owns client wallet while connected"
+    );
+
+    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel();
+    client
+        .on_disconnect(Arc::new(move || {
+            let _ = disc_tx.send(());
+        }))
+        .await;
+
+    // Wait for watchdog expiry WITHOUT dropping `client`.
+    tokio::time::timeout(std::time::Duration::from_secs(3), disc_rx.recv())
+        .await
+        .expect("watchdog expiry must trigger on_disconnect")
+        .expect("disconnect notification");
+
+    assert!(
+        !client.is_connected(),
+        "is_connected() must be false after watchdog expiry"
+    );
+
+    // While `client` is still alive in scope, its Peer / wallet must already
+    // have been dropped by full teardown (M-7).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while weak_client_wallet.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        weak_client_wallet.strong_count(),
+        0,
+        "Peer/wallet must be dropped immediately on watchdog teardown even while AuthSocketClient is still held"
+    );
+
+    assert!(
+        client.emit("afterWatchdog", &json!({})).await.is_err(),
+        "emit must fail after watchdog teardown"
+    );
+    drop(client);
 }

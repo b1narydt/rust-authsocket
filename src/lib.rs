@@ -141,9 +141,9 @@ mod test_frames;
 /// can name the types appearing in this crate's public API without adding a
 /// potentially divergent direct dependency.
 pub use bsv;
-#[cfg(feature = "server")]
-pub use peer_session::PeerPumpReceivers;
 pub use peer_session::{PeerHandle, VerifiedEvent};
+#[cfg(feature = "server")]
+pub use peer_session::{PeerPumpReceivers, DEFAULT_SERVER_SEEN_NONCE_CAP};
 pub use transport::MAX_PENDING_AUTH_MESSAGES;
 
 /// The client's liveness cadence, exposed so a consumer can size its own
@@ -153,8 +153,9 @@ pub use transport::MAX_PENDING_AUTH_MESSAGES;
 /// the watchdog declares it dead.
 #[cfg(feature = "client")]
 pub use client::{
-    AuthSocketClientOptions, AUTHENTICATION_SUCCESS_TIMEOUT, KEEPALIVE_INTERVAL,
-    MAX_SOCKET_URL_LENGTH, READ_DEADLINE,
+    AuthSocketClientOptions, AUTHENTICATION_SUCCESS_TIMEOUT, DEFAULT_CLIENT_SEEN_NONCE_CAP,
+    DEFAULT_SESSION_ROTATION_INTERVAL, DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD,
+    KEEPALIVE_INTERVAL, MAX_SOCKET_URL_LENGTH, READ_DEADLINE,
 };
 pub use wire::{
     decode_event_checked, encode_event_checked, is_valid_identity_key, room_id, split_room_id,
@@ -180,7 +181,7 @@ pub use server::{
 pub use server_io::{
     attach, attach_with_options, emit_signed_to_all, emit_signed_to_identity, emit_signed_to_room,
     emit_signed_to_socket, emit_signed_to_socket_for, recommended_socket_io_builder,
-    send_certificate_response, AppDispatcher, AttachOptions,
+    send_certificate_response, AppDispatcher, AttachOptions, DEFAULT_PENDING_CONNECT_TTL,
     RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES,
 };
 

@@ -22,7 +22,9 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::types::AuthMessage;
@@ -37,8 +39,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::peer_session::{PeerPumpReceivers, VerifiedEvent};
 use crate::server::{
-    AuthSocketServer, ConnectionId, ServerErrorContext, ServerErrorPhase, SharedAuthSocketServer,
-    VerifiedEventSink,
+    maybe_shrink_map, AuthSocketServer, ConnectionId, ServerErrorContext, ServerErrorPhase,
+    SharedAuthSocketServer, VerifiedEventSink,
 };
 use crate::wire::AUTH_MESSAGE_EVENT;
 
@@ -54,6 +56,13 @@ use crate::wire::AUTH_MESSAGE_EVENT;
 /// (`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`) application payload cap for all byte
 /// distributions.
 pub const RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Default maximum time a socket registered in connect middleware may wait
+/// without reaching the post-ACK connect handler before the pending-connection
+/// reaper evicts it and releases its [`AuthSocketServer`] slot (M-3).
+pub const DEFAULT_PENDING_CONNECT_TTL: Duration = Duration::from_secs(10);
+
+type PendingConnections = Arc<Mutex<HashMap<Arc<str>, (ConnectionId, tokio::time::Instant)>>>;
 
 /// Build a [`SocketIoBuilder`] preconfigured with
 /// [`RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES`] so 1 MiB application payloads
@@ -75,6 +84,11 @@ pub struct AttachOptions {
     /// `joinFailed`, `leaveFailed`) when built-in verbs or frame decoding fail
     /// on an authenticated socket. Default: `true`.
     pub emit_failure_events: bool,
+    /// Maximum time a socket registered in connect middleware may sit in the
+    /// pre-ACK `pending_connections` table before being reaped (M-3). When
+    /// `None`, falls back to the server's configured handshake timeout or
+    /// [`DEFAULT_PENDING_CONNECT_TTL`].
+    pub pending_connect_ttl: Option<Duration>,
 }
 
 impl Default for AttachOptions {
@@ -82,6 +96,7 @@ impl Default for AttachOptions {
         Self {
             built_in_room_verbs: true,
             emit_failure_events: true,
+            pending_connect_ttl: None,
         }
     }
 }
@@ -95,8 +110,95 @@ impl AttachOptions {
         Self {
             built_in_room_verbs: false,
             emit_failure_events: true,
+            pending_connect_ttl: None,
         }
     }
+
+    /// Override the pre-ACK pending-connection reaper TTL.
+    #[must_use]
+    pub fn with_pending_connect_ttl(mut self, ttl: Duration) -> Self {
+        self.pending_connect_ttl = Some(ttl);
+        self
+    }
+}
+
+/// Reap pre-ACK middleware registrations older than `ttl`, compacting the
+/// pending map and freeing their [`AuthSocketServer`] slots so pre-ACK drops
+/// cannot leak memory or starve `ConnectionLimits::max_total` (M-3).
+fn reap_expired_pending_connections<W>(
+    server: &AuthSocketServer<W>,
+    pending: &PendingConnections,
+    ttl: Duration,
+) -> usize
+where
+    W: WalletInterface + 'static,
+{
+    let now = tokio::time::Instant::now();
+    let expired: Vec<ConnectionId> = {
+        let mut map = pending.lock();
+        let mut stale = Vec::new();
+        map.retain(|_, (cid, inserted_at)| {
+            if now.saturating_duration_since(*inserted_at) >= ttl {
+                stale.push(cid.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !stale.is_empty() {
+            maybe_shrink_map(&mut map);
+        }
+        stale
+    };
+    let count = expired.len();
+    for cid in expired {
+        warn!(
+            sid = %cid.socket_id(),
+            generation = cid.generation(),
+            ttl_ms = ttl.as_millis(),
+            "authsocket: reaping orphaned pre-ACK pending connection"
+        );
+        let _ = server.remove_connection_if_current(&cid);
+    }
+    count
+}
+
+fn ensure_pending_reaper_started<W>(
+    started: &AtomicBool,
+    server: &Arc<AuthSocketServer<W>>,
+    pending: &PendingConnections,
+    ttl: Duration,
+) where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    if started.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let weak_server = Arc::downgrade(server);
+    let pending = Arc::clone(pending);
+    let tick = (ttl / 2).clamp(Duration::from_millis(10), Duration::from_secs(5));
+    let handle = runtime.spawn(async move {
+        let mut interval = tokio::time::interval(tick);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(server) = weak_server.upgrade() else {
+                break;
+            };
+            let _ = reap_expired_pending_connections(&server, &pending, ttl);
+        }
+    });
+    server.register_background_task(handle.abort_handle());
 }
 
 /// Consumer hook for verified application events the adapter does not handle
@@ -161,18 +263,36 @@ pub fn attach_with_options<W, F, D>(
     F: Fn() -> Result<W, String> + Send + Sync + 'static,
     D: AppDispatcher<W> + ?Sized + 'static,
 {
-    let io_handle = io.clone();
     let wallet_factory = Arc::new(wallet_factory);
-    let pending_connections: Arc<Mutex<HashMap<String, ConnectionId>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending_connections: PendingConnections = Arc::new(Mutex::new(HashMap::new()));
+    let pending_ttl = options
+        .pending_connect_ttl
+        .or_else(|| server.handshake_timeout())
+        .unwrap_or(DEFAULT_PENDING_CONNECT_TTL);
+    let reaper_started = Arc::new(AtomicBool::new(false));
+    ensure_pending_reaper_started(&reaper_started, &server, &pending_connections, pending_ttl);
 
     let mw_server = server.clone();
     let mw_wallet_factory = wallet_factory.clone();
     let mw_pending = pending_connections.clone();
+    let mw_reaper_started = reaper_started.clone();
 
-    let connect_handler = (move |socket: SocketRef| {
+    // Extract `SocketIo` per connect instead of capturing `io.clone()` in the
+    // namespace handler closure: capturing `SocketIo` inside its own namespace
+    // handler creates an unbreakable `SocketIo -> Client -> Namespace ->
+    // connect_handler -> SocketIo` reference cycle that leaks the entire server
+    // and dispatcher on drop (M-4).
+    let connect_handler = (move |socket: SocketRef, io_handle: SocketIo| {
         let sid = socket.id.to_string();
-        let Some(connection_id) = pending_connections.lock().remove(&sid) else {
+        let removed = {
+            let mut pending = pending_connections.lock();
+            let entry = pending.remove(sid.as_str());
+            if entry.is_some() {
+                maybe_shrink_map(&mut pending);
+            }
+            entry
+        };
+        let Some((connection_id, _)) = removed else {
             warn!(sid = %sid, "authsocket: missing pre-registered connection id — closing socket");
             socket.disconnect().ok();
             return;
@@ -199,7 +319,7 @@ pub fn attach_with_options<W, F, D>(
             return;
         };
         let weak_server = Arc::downgrade(&server);
-        let sink_io = io_handle.clone();
+        let sink_io = io_handle;
         let sink_socket = socket.clone();
         let sink_dispatcher = Arc::downgrade(&dispatcher);
         let sink_server = weak_server.clone();
@@ -251,7 +371,11 @@ pub fn attach_with_options<W, F, D>(
                 }
             })
         });
-        if !server.set_verified_event_sink_for(&connection_id, &sink) {
+        // Register the sink weakly on `Connection`: `run_socket_connection_pump`
+        // strongly owns `sink` for the pump's lifetime, avoiding a cross-crate
+        // `AuthSocketServer -> Connection -> sink -> SocketRef/SocketIo ->
+        // Namespace -> connect_handler -> AuthSocketServer` reference cycle (M-4).
+        if !server.set_weak_verified_event_sink_for(&connection_id, &sink) {
             warn!(sid = %sid, "authsocket: connection replaced before sink registration");
             return;
         }
@@ -265,6 +389,8 @@ pub fn attach_with_options<W, F, D>(
         ));
     })
     .with(move |socket: SocketRef| {
+        ensure_pending_reaper_started(&mw_reaper_started, &mw_server, &mw_pending, pending_ttl);
+
         let sid = socket.id.to_string();
         info!(sid = %sid, "authsocket: new Socket.IO connection");
 
@@ -299,8 +425,11 @@ pub fn attach_with_options<W, F, D>(
             return Err("total connection limit exceeded".to_string());
         };
 
-        let server_msg = mw_server.clone();
-        let server_dc = mw_server.clone();
+        // Per-socket handlers capture `Weak<AuthSocketServer>` so a stuck or
+        // retained socketioxide `Socket` can never form a strong ownership
+        // cycle back to `AuthSocketServer` (M-4).
+        let server_msg: Weak<AuthSocketServer<W>> = Arc::downgrade(&mw_server);
+        let server_dc: Weak<AuthSocketServer<W>> = Arc::downgrade(&mw_server);
         let pending_dc = mw_pending.clone();
         let connection_id_msg = connection_id.clone();
         let connection_id_dc = connection_id.clone();
@@ -317,6 +446,10 @@ pub fn attach_with_options<W, F, D>(
                 let server = server_msg.clone();
                 let connection_id = connection_id_msg.clone();
                 async move {
+                    let Some(server) = server.upgrade() else {
+                        socket.disconnect().ok();
+                        return;
+                    };
                     let sid = socket.id.to_string();
                     let incoming = match incoming {
                         Ok(m) => m,
@@ -371,14 +504,24 @@ pub fn attach_with_options<W, F, D>(
                 let connection_id = connection_id_dc.clone();
                 async move {
                     let sid = socket.id.to_string();
-                    pending.lock().remove(&sid);
-                    let _ = server.remove_connection_if_current(&connection_id);
+                    {
+                        let mut pending = pending.lock();
+                        if pending.remove(sid.as_str()).is_some() {
+                            maybe_shrink_map(&mut pending);
+                        }
+                    }
+                    if let Some(server) = server.upgrade() {
+                        let _ = server.remove_connection_if_current(&connection_id);
+                    }
                     info!(sid = %sid, reason = ?reason, "authsocket: client disconnected");
                 }
             },
         );
 
-        mw_pending.lock().insert(sid, connection_id);
+        mw_pending.lock().insert(
+            connection_id.socket_id_arc(),
+            (connection_id, tokio::time::Instant::now()),
+        );
         Ok(())
     });
 
@@ -1060,5 +1203,117 @@ mod tests {
             assert!(direct.contains(&signed), "{:?}", msg.message_type);
             assert!(!via_value.contains(&signed), "{:?}", msg.message_type);
         }
+    }
+
+    #[tokio::test]
+    async fn pending_connections_reaper_evicts_orphans_compacts_map_and_frees_limit_slots() {
+        let server = Arc::new(AuthSocketServer::new());
+        server.set_connection_limits(crate::server::ConnectionLimits {
+            max_total: 2,
+            max_per_identity: 0,
+        });
+        let pending: PendingConnections = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+
+        let cid1 = server
+            .try_add_connection("orphan-1", wallet())
+            .expect("slot 1 available");
+        let cid2 = server
+            .try_add_connection("orphan-2", wallet())
+            .expect("slot 2 available");
+        assert!(
+            server.try_add_connection("blocked-3", wallet()).is_none(),
+            "max_total=2 must reject third connection while orphans occupy slots"
+        );
+
+        let stale_at = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(tokio::time::Instant::now);
+        {
+            let mut map = pending.lock();
+            map.insert(Arc::from("orphan-1"), (cid1, stale_at));
+            map.insert(Arc::from("orphan-2"), (cid2, stale_at));
+        }
+
+        let reaped = reap_expired_pending_connections(&server, &pending, Duration::from_millis(1));
+        assert_eq!(reaped, 2);
+        assert!(pending.lock().is_empty());
+        assert_eq!(server.connection_count(), 0);
+
+        // Slots recovered — a new connection can now register.
+        let cid3 = server
+            .try_add_connection("fresh-3", wallet())
+            .expect("slot must be recovered after orphan reaping");
+        assert!(server.remove_connection_if_current(&cid3));
+
+        // M-6: verify pending_connections map compacts after an orphan storm.
+        server.set_connection_limits(crate::server::ConnectionLimits::default());
+        {
+            let mut map = pending.lock();
+            for i in 0..200 {
+                let sid = format!("storm-{i}");
+                let cid = server.add_connection(&sid, wallet());
+                map.insert(Arc::from(sid), (cid, stale_at));
+            }
+            assert!(
+                map.capacity() >= 200,
+                "precondition: map grew to accommodate 200 entries"
+            );
+        }
+        let storm_reaped =
+            reap_expired_pending_connections(&server, &pending, Duration::from_millis(1));
+        assert_eq!(storm_reaped, 200);
+        assert!(pending.lock().is_empty());
+        assert_eq!(server.connection_count(), 0);
+        assert!(
+            pending.lock().capacity() <= 64,
+            "pending map must compact after reaping storm, got capacity {}",
+            pending.lock().capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_and_drop_has_no_arc_reference_cycle() {
+        let (layer, io) = SocketIo::new_layer();
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        let dispatcher = Arc::new(NoopDispatcher);
+        let weak_server = Arc::downgrade(&server);
+        let weak_dispatcher = Arc::downgrade(&dispatcher);
+
+        attach(
+            &io,
+            Arc::clone(&server),
+            || Ok(wallet()),
+            Arc::clone(&dispatcher),
+        );
+
+        // Also start a reaper background task and verify server Drop aborts it cleanly.
+        let pending: PendingConnections = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let reaper_started = AtomicBool::new(false);
+        ensure_pending_reaper_started(&reaper_started, &server, &pending, Duration::from_secs(60));
+        assert!(reaper_started.load(Ordering::Acquire));
+
+        drop(layer);
+        drop(io);
+        drop(server);
+        drop(dispatcher);
+
+        // Yield briefly so the aborted reaper task finishes unwinding its future.
+        for _ in 0..10 {
+            if weak_server.strong_count() == 0 && weak_dispatcher.strong_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            weak_server.strong_count(),
+            0,
+            "AuthSocketServer leaked via Arc reference cycle after attach + drop"
+        );
+        assert_eq!(
+            weak_dispatcher.strong_count(),
+            0,
+            "AppDispatcher leaked via Arc reference cycle after attach + drop"
+        );
     }
 }
