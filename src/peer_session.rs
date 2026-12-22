@@ -4,11 +4,11 @@
 //! [`ChannelTransport`]. Inbound frames are feed-only; the server adapter takes
 //! exclusive ownership of the observer receivers and drains them for the life
 //! of the connection.
-//!  - [`PeerHandle::emit_existing`] — sign an application event for an
-//!    **already-authenticated** session and return the `AuthMessage` to emit.
-//!    Fails closed (`SessionNotFound`) if no authenticated session exists;
-//!    never initiates a handshake. This is the ONLY correct primitive for
-//!    server→client emits and room broadcasts.
+//!  - [`PeerHandle::emit_existing`] / [`PeerHandle::emit_existing_encoded`] —
+//!    sign an application event for an **already-authenticated** session and
+//!    return the `AuthMessage` to emit. Fails closed (`SessionNotFound`) if no
+//!    authenticated session exists; never initiates a handshake. This is the
+//!    ONLY correct primitive for server→client emits and room broadcasts.
 //!
 //! The bsv-sdk `Peer` owns its receive task. Observer results are asynchronous
 //! and intentionally are not correlated back to individual inbound frames.
@@ -23,6 +23,8 @@ use std::time::Duration;
 #[cfg(feature = "server")]
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::error::AuthError;
+#[cfg(feature = "server")]
+use bsv::auth::peer::BackgroundError;
 use bsv::auth::peer::Peer;
 #[cfg(feature = "server")]
 use bsv::auth::peer::{OnCertificateRequestReceived, OnCertificatesReceived};
@@ -108,15 +110,22 @@ pub struct PeerPumpReceivers {
     /// async certificate authorization (eliminates C-2 concurrent-sink races).
     #[cfg(feature = "server")]
     pub(crate) released_events: Option<mpsc::UnboundedReceiver<Vec<VerifiedEvent>>>,
+    /// Server-side SDK background error receiver multiplexed directly into
+    /// `run_connection_pump` (avoids spawning an extra idle Tokio task per socket).
+    #[cfg(feature = "server")]
+    pub(crate) error_rx: Option<mpsc::Receiver<BackgroundError>>,
+    /// Server-side error handler callback paired with `error_rx`.
+    #[cfg(feature = "server")]
+    pub(crate) on_peer_error: Option<PeerErrorCallback>,
 }
 
 #[cfg(feature = "server")]
 impl PeerPumpReceivers {
-    /// The exact connection registration these take-once receivers belong to.
-    pub fn connection_id(&self) -> &crate::server::ConnectionId {
-        self.connection_id
-            .as_ref()
-            .expect("server-owned pump receivers always carry a connection id")
+    /// The exact connection registration these take-once receivers belong to,
+    /// or `None` when taken from a client-side [`PeerHandle`].
+    #[must_use]
+    pub fn connection_id(&self) -> Option<&crate::server::ConnectionId> {
+        self.connection_id.as_ref()
     }
 }
 
@@ -134,6 +143,12 @@ pub struct PeerHandle<W: WalletInterface + 'static> {
     /// Decoded, verified BRC-103 general-message payloads with their verified
     /// sender key (app events).
     general_rx: SyncMutex<Option<GeneralMessageReceiver>>,
+    /// Server-owned SDK background error receiver transferred to the connection
+    /// pump instead of spawning a per-connection error task.
+    #[cfg(feature = "server")]
+    error_rx: SyncMutex<Option<mpsc::Receiver<BackgroundError>>>,
+    #[cfg(feature = "server")]
+    on_peer_error: Option<PeerErrorCallback>,
     /// Serializes server-side certificate response production on this peer.
     #[cfg(feature = "server")]
     certificate_io: Mutex<()>,
@@ -142,8 +157,11 @@ pub struct PeerHandle<W: WalletInterface + 'static> {
 impl<W: WalletInterface + 'static> PeerHandle<W> {
     /// Build a fresh session for one connection.
     ///
-    /// Must be called from inside a Tokio runtime because bsv-sdk starts the
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime because bsv-sdk starts the
     /// Peer's background receive task during construction.
+    #[must_use]
     pub fn new(wallet: W) -> Self {
         #[cfg(feature = "server")]
         {
@@ -212,30 +230,74 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
             peer.on_certificate_request()
                 .expect("on_certificate_request must succeed on a fresh Peer"),
         );
-        let mut error_rx = peer
+        let error_rx = peer
             .on_error()
             .expect("on_error must succeed on a fresh Peer");
-        tokio::spawn(async move {
-            while let Some(background) = error_rx.recv().await {
-                tracing::warn!(
-                    message_type = ?background.message_type,
-                    error = %background.error,
-                    "authsocket: background peer dispatch failed"
-                );
-                #[cfg(feature = "server")]
-                if let Some(cb) = &on_peer_error {
-                    cb(background.message_type, background.error.to_string());
+
+        #[cfg(feature = "server")]
+        let stored_error_rx = if server_connection_owned {
+            // Server connections multiplex `error_rx` directly inside
+            // `run_connection_pump`, saving 1 idle Tokio task per socket.
+            Some(error_rx)
+        } else {
+            let mut error_rx = error_rx;
+            tokio::spawn(async move {
+                while let Some(background) = error_rx.recv().await {
+                    tracing::warn!(
+                        message_type = ?background.message_type,
+                        error = %background.error,
+                        "authsocket: background peer dispatch failed"
+                    );
                 }
-            }
-        });
+            });
+            None
+        };
+        #[cfg(not(feature = "server"))]
+        {
+            let mut error_rx = error_rx;
+            tokio::spawn(async move {
+                while let Some(background) = error_rx.recv().await {
+                    tracing::warn!(
+                        message_type = ?background.message_type,
+                        error = %background.error,
+                        "authsocket: background peer dispatch failed"
+                    );
+                }
+            });
+        }
+
         Self {
             peer,
             incoming_tx,
             outgoing_rx: SyncMutex::new(Some(outgoing_rx)),
             general_rx: SyncMutex::new(Some(general_rx)),
             #[cfg(feature = "server")]
+            error_rx: SyncMutex::new(stored_error_rx),
+            #[cfg(feature = "server")]
+            on_peer_error,
+            #[cfg(feature = "server")]
             certificate_io: Mutex::new(()),
         }
+    }
+
+    /// Sign pre-encoded, pre-validated application envelope bytes for an
+    /// **already-authenticated** session and return the `AuthMessage`s to
+    /// `emit`.
+    ///
+    /// Used by room and multi-recipient broadcasts so validation and JSON
+    /// serialization execute **once** before fanning out across recipients.
+    /// Fails closed (`SessionNotFound | NotAuthenticated`) if no authenticated
+    /// session exists; never initiates a handshake.
+    pub async fn emit_existing_encoded(
+        &self,
+        identity_key: &str,
+        encoded_payload: &[u8],
+    ) -> Result<Vec<AuthMessage>, AuthError> {
+        let msg = self
+            .peer
+            .create_general_message(identity_key, encoded_payload.to_vec())
+            .await?;
+        Ok(vec![msg])
     }
 
     /// Sign an application event for an **already-authenticated** session and
@@ -250,11 +312,7 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
     ) -> Result<Vec<AuthMessage>, AuthError> {
         let payload = encode_event_checked(event_name, data, max_bytes)
             .map_err(|e| AuthError::SerializationError(e.to_string()))?;
-        let msg = self
-            .peer
-            .create_general_message(identity_key, payload)
-            .await?;
-        Ok(vec![msg])
+        self.emit_existing_encoded(identity_key, &payload).await
     }
 
     /// Sign an application event for an **already-authenticated** session and
@@ -279,6 +337,7 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
     }
 
     /// Direct access to the owned, internally synchronized `Peer`.
+    #[must_use]
     pub fn peer(&self) -> &Peer<W> {
         &self.peer
     }
@@ -332,6 +391,16 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
         Ok(())
     }
 
+    /// Non-blocking enqueue of one inbound frame to the SDK-owned background
+    /// receive task, enforcing the [`crate::transport::MAX_PENDING_AUTH_MESSAGES`]
+    /// queue cap without parking Tokio tasks.
+    pub fn try_feed(
+        &self,
+        inbound: AuthMessage,
+    ) -> Result<(), Box<mpsc::error::TrySendError<AuthMessage>>> {
+        self.incoming_tx.try_send(inbound).map_err(Box::new)
+    }
+
     /// Push one inbound frame to the SDK-owned background receive task.
     pub async fn feed(&self, inbound: AuthMessage) {
         let _ = self.incoming_tx.send(inbound).await;
@@ -348,6 +417,7 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
     /// wallet` drives a client-side wallet lane through `PeerHandle` directly,
     /// so gating this on the `server` feature leaves that configuration able to
     /// `feed` frames in with no way to get anything back.
+    #[must_use]
     pub fn take_pump_receivers(&self) -> Option<PeerPumpReceivers> {
         let mut outgoing_guard = self.outgoing_rx.lock();
         let mut general_guard = self.general_rx.lock();
@@ -356,6 +426,8 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
         }
         let outgoing = outgoing_guard.take()?;
         let general = general_guard.take()?;
+        #[cfg(feature = "server")]
+        let error_rx = self.error_rx.lock().take();
         Some(PeerPumpReceivers {
             outgoing,
             general,
@@ -363,9 +435,14 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
             connection_id: None,
             #[cfg(feature = "server")]
             released_events: None,
+            #[cfg(feature = "server")]
+            error_rx,
+            #[cfg(feature = "server")]
+            on_peer_error: self.on_peer_error.clone(),
         })
     }
 
+    #[must_use]
     pub fn normalize_outbound(mut message: AuthMessage) -> AuthMessage {
         if message
             .requested_certificates
@@ -388,6 +465,8 @@ mod tests {
     use super::*;
     use bsv::auth::session_manager::{MarkSeen, DEFAULT_SESSION_IDLE_TTL_MS};
     use bsv::auth::types::PeerSession;
+    use bsv::primitives::private_key::PrivateKey;
+    use bsv::wallet::proto_wallet::ProtoWallet;
 
     fn authenticated_session() -> PeerSession {
         PeerSession {
@@ -399,6 +478,19 @@ mod tests {
             certificates_required: false,
             certificates_validated: true,
         }
+    }
+
+    #[tokio::test]
+    async fn client_peer_pump_receivers_connection_id_returns_none_without_panicking() {
+        let wallet = ProtoWallet::new(
+            PrivateKey::from_hex(
+                "0000000000000000000000000000000000000000000000000000000000000011",
+            )
+            .expect("key"),
+        );
+        let handle = PeerHandle::new(wallet);
+        let receivers = handle.take_pump_receivers().expect("receivers");
+        assert!(receivers.connection_id().is_none());
     }
 
     #[test]

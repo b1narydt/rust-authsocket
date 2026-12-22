@@ -15,7 +15,7 @@ default = []
 server = ["dep:socketioxide"]
 # Client side: AuthSocketClient over rust_socketio (matches
 # rust-messagebox-client).
-client = ["dep:rust_socketio"]
+client = ["dep:rust_socketio", "dep:url"]
 
 [dependencies]
 # BRC-103 auth engine (Peer, Transport, AuthMessage) — we wrap, never reimplement.
@@ -30,12 +30,13 @@ serde_json = "1"
 tracing = "0.1"
 # Brief, non-poisoning map locks (per-socket Arc cloned out; never held across await).
 parking_lot = "0.12"
-# join_all for concurrent per-member broadcast signing.
+# Bounded-concurrency streaming fan-out for per-member broadcast signing.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Socket.IO backends (optional, behind the `server` / `client` features).
 socketioxide = { version = "0.15", optional = true }
 rust_socketio = { version = "0.6", features = ["async"], optional = true }
+url = { version = "2", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

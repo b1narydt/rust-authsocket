@@ -5,22 +5,35 @@ the post-fix source in this branch.
 
 ## Open
 
-- **C-4 — Sev-3 — empty-batch guard is narrower than authorizer mode**
-  (`src/server.rs`): the empty-certificate rejection is conditional on
-  `sdk_certificate_gate`, so an authorizer configured without
-  `set_certificates_to_request` still receives an empty verified batch.
-- **C-6 — Sev-4 — post-frame rejection re-check removed**
-  (`src/server_io.rs`): the adapter feeds an inbound frame without the parent
-  implementation's immediate post-frame certificate-rejection re-check. The
-  authorization deadline and opt-in fast-fail still bound the pending state.
-- **E-4 — Sev-4 — feed-only tests overstate what they prove**
-  (`src/server.rs`):
-  `default_server_drains_unsolicited_verified_certificate_batches` and
-  `late_certificate_listener_does_not_wedge_response_processing` only establish
-  that feed-only `on_auth_message` calls remain bounded; neither test observes a
-  drain or completed response processing.
+None. All previously deferred review items have been resolved.
 
-## Closed in this round
+## Closed in Pass 2 (Wave-3 Ultra-Hardening)
+
+- **C-4 — Sev-3 — empty-batch guard is narrower than authorizer mode**
+  (`src/server.rs`): resolved by design and documented explicitly. When a
+  server configures a `CertificateAuthorizer` *without*
+  `set_certificates_to_request`, the authorizer intentionally receives the
+  empty verified certificate batch so consumers can implement certificate-less
+  admission policies (e.g., admitting uncertified peers with reduced privileges
+  or logging/rejecting them with a custom reason; see ATLAS #12 and
+  `certificate_authorizer_without_requested_certificates_can_admit_or_reject_empty_batch`).
+  When `set_certificates_to_request` *is* configured (`sdk_certificate_gate`),
+  empty batches are rejected unconditionally before invoking the authorizer.
+- **C-6 — Sev-4 — post-frame rejection re-check removed** (`src/server_io.rs`):
+  closed by restoring the immediate post-frame `is_rejected_for(&socket_id,
+  connection_id)` check right after `on_auth_message_for` returns, disconnecting
+  the socket immediately without waiting for the authorization timeout or
+  another inbound frame. Additionally, malformed `TryData<AuthMessage>` frames
+  now fail closed and disconnect immediately (P1-2).
+- **E-4 — Sev-4 — feed-only tests overstate what they prove**
+  (`src/server.rs`): closed by strengthening
+  `default_server_drains_unsolicited_verified_certificate_batches` and
+  `late_certificate_listener_does_not_wedge_response_processing` to run full
+  two-peer handshakes with real signed `CertificateResponse` frames and assert
+  actual drain completion, verified post-batch general-event delivery, and
+  explicit listener observation.
+
+## Closed in Wave 3 Round 1
 
 - **C-2 — Sev-3 — deferred-event ordering** (`src/server.rs`,
   `src/peer_session.rs`): closed by routing released certificate-authorization

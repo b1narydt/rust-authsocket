@@ -1513,3 +1513,208 @@ async fn authsocket_client_observes_server_certificates_deterministically() {
 
     client.disconnect().await.expect("disconnect");
 }
+
+#[tokio::test]
+async fn one_mib_event_round_trips_with_recommended_socket_io_builder() {
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    // P2-9: `recommended_socket_io_builder()` sets a 5 MiB Socket.IO frame cap
+    // so a ~1 MiB BRC-103 payload (~3.5-4 MiB JSON byte array) round-trips
+    // cleanly in both directions.
+    let (layer, io) = authsocket::recommended_socket_io_builder().build_layer();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    attach(
+        &io,
+        core.clone(),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(TestDispatcher { seen: seen_tx }),
+    );
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = AuthSocketClient::connect(
+        &format!("http://{addr}"),
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+    )
+    .await
+    .expect("client connect");
+
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+    client
+        .on(
+            "largeReply",
+            Arc::new(move |data| {
+                let _ = reply_tx.send(data);
+            }),
+        )
+        .await;
+
+    // 960 KiB string fits within the 1 MiB application envelope cap while
+    // expanding to ~3.4 MiB as a JSON byte array in AuthMessage.payload.
+    let large_body = "x".repeat(960 * 1024);
+    client
+        .emit("largeUpload", &json!({ "blob": large_body }))
+        .await
+        .expect("emit near-1 MiB event");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(10), seen_rx.recv())
+        .await
+        .expect("server should receive near-1 MiB event")
+        .expect("server event channel open");
+    assert_eq!(received.event_name, "largeUpload");
+    assert_eq!(
+        received
+            .data
+            .get("blob")
+            .and_then(Value::as_str)
+            .map(str::len),
+        Some(960 * 1024)
+    );
+
+    // Now send a near-1 MiB signed event back from server to client.
+    let sent = authsocket::emit_signed_to_identity(
+        &io,
+        &core,
+        &client_identity,
+        "largeReply",
+        &json!({ "blob": large_body }),
+    )
+    .await;
+    assert_eq!(sent, 1);
+
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx.recv())
+        .await
+        .expect("client should receive near-1 MiB reply")
+        .expect("reply channel open");
+    assert_eq!(
+        reply.get("blob").and_then(Value::as_str).map(str::len),
+        Some(960 * 1024)
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn malformed_auth_message_disconnects_socket_fail_closed() {
+    let core: SharedAuthSocketServer<ProtoWallet> = Arc::new(AuthSocketServer::new());
+    let (layer, io) = authsocket::recommended_socket_io_builder().build_layer();
+    let (seen_tx, _seen_rx) = mpsc::unbounded_channel();
+    attach(
+        &io,
+        core.clone(),
+        || {
+            Ok(ProtoWallet::new(
+                PrivateKey::from_hex(SERVER_KEY).expect("server key"),
+            ))
+        },
+        Arc::new(TestDispatcher { seen: seen_tx }),
+    );
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
+    let raw_client = rust_socketio::asynchronous::ClientBuilder::new(format!("http://{addr}"))
+        .on(Event::Connect, move |_, _| {
+            let ready_tx = ready_tx.clone();
+            async move {
+                let _ = ready_tx.try_send(());
+            }
+            .boxed()
+        })
+        .on(Event::Close, move |_, _| {
+            let closed_tx = closed_tx.clone();
+            async move {
+                let _ = closed_tx.try_send(());
+            }
+            .boxed()
+        })
+        .transport_type(TransportType::Websocket)
+        .reconnect(false)
+        .connect()
+        .await
+        .expect("raw connect");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx.recv())
+        .await
+        .expect("connect ack")
+        .expect("ready channel");
+
+    // Emit a syntactically valid JSON object that fails `AuthMessage` schema
+    // deserialization. Server must disconnect fail-closed (P1-2).
+    raw_client
+        .emit(AUTH_MESSAGE_EVENT, json!({ "notAnAuthMessage": true }))
+        .await
+        .expect("emit malformed frame");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx.recv())
+        .await
+        .expect("server must disconnect malformed authMessage promptly")
+        .expect("close channel");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while core.connection_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(core.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn client_handshake_fails_fast_when_server_closes_socket() {
+    let client_identity = identity_of(CLIENT_KEY).await;
+    let (layer, io) = SocketIo::new_layer();
+    // Server accepts the Socket.IO connection and then closes it shortly after
+    // receiving any authMessage without completing BRC-103.
+    io.ns("/", |socket: SocketRef| {
+        socket.on(AUTH_MESSAGE_EVENT, |s: SocketRef, _data: Data<Value>| {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = s.disconnect();
+            });
+        });
+    });
+
+    let app = axum::Router::new().layer(layer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let started = tokio::time::Instant::now();
+    let result = AuthSocketClient::connect(
+        &format!("http://{addr}"),
+        &client_identity,
+        ProtoWallet::new(PrivateKey::from_hex(CLIENT_KEY).expect("client key")),
+    )
+    .await;
+
+    let elapsed = started.elapsed();
+    assert!(
+        result.is_err(),
+        "connect must fail when server closes during BRC-103 handshake"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "handshake must fast-fail on socket close instead of waiting 30s (took {elapsed:?})"
+    );
+}

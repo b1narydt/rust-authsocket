@@ -13,17 +13,20 @@
 //!
 //! [`Peer`]: bsv::auth::peer::Peer
 
-use std::sync::Mutex;
-
 use bsv::auth::error::AuthError;
 use bsv::auth::transports::Transport;
 use bsv::auth::types::AuthMessage;
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-/// Channel size for in-flight auth frames in each direction.
-const CHANNEL_CAP: usize = 32;
+/// Maximum number of inbound `"authMessage"` frames queued per connection
+/// before backpressure fails closed (matches TS `maxPendingAuthMessages = 32`).
+pub const MAX_PENDING_AUTH_MESSAGES: usize = 32;
 
-/// A [`Transport`] whose two directions are plain mpsc channels.
+/// Channel size for in-flight auth frames in each direction.
+const CHANNEL_CAP: usize = MAX_PENDING_AUTH_MESSAGES;
+
+/// A [`Transport`] whose two directions are plain bounded mpsc channels.
 ///
 /// Construct with [`ChannelTransport::new`], which returns the transport plus
 /// the two channel ends the Socket.IO layer owns:
@@ -36,6 +39,7 @@ pub struct ChannelTransport {
 
 impl ChannelTransport {
     /// Returns `(transport, incoming_tx, outgoing_rx)`.
+    #[must_use]
     pub fn new() -> (Self, mpsc::Sender<AuthMessage>, mpsc::Receiver<AuthMessage>) {
         let (in_tx, in_rx) = mpsc::channel(CHANNEL_CAP);
         let (out_tx, out_rx) = mpsc::channel(CHANNEL_CAP);
@@ -57,10 +61,14 @@ impl Transport for ChannelTransport {
     }
 
     fn subscribe(&self) -> mpsc::Receiver<AuthMessage> {
-        self.incoming_rx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("ChannelTransport::subscribe called more than once")
+        if let Some(rx) = self.incoming_rx.lock().take() {
+            rx
+        } else {
+            tracing::error!(
+                "ChannelTransport::subscribe called more than once; returning closed receiver"
+            );
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        }
     }
 }

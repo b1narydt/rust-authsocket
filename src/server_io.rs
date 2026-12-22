@@ -20,6 +20,7 @@
 //! either direction (a raw event would be an authentication-bypass surface).
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -27,8 +28,10 @@ use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::types::AuthMessage;
 use bsv::wallet::interfaces::WalletInterface;
 use futures_util::FutureExt;
+use parking_lot::Mutex;
 use serde_json::Value;
 use socketioxide::extract::{SocketRef, TryData};
+use socketioxide::handler::ConnectHandler;
 use socketioxide::{SocketIo, SocketIoBuilder};
 use tracing::{debug, error, info, warn};
 
@@ -39,19 +42,23 @@ use crate::server::{
 };
 use crate::wire::AUTH_MESSAGE_EVENT;
 
-/// Recommended Engine.IO `max_payload` size (4 MiB) for a `socketioxide`
+/// Recommended Engine.IO `max_payload` size (5 MiB) for a `socketioxide`
 /// server carrying BRC-103 `AuthMessage` frames.
 ///
 /// `socketioxide` defaults to a 100 KB Engine.IO payload cap. Because BRC-103
-/// `payload` and `signature` fields serialize as JSON `number[]` arrays (~3.5x
-/// expansion), 100 KB rejects application payloads larger than ~25 KB. Setting
-/// `max_payload` to 4 MiB comfortably fits the default 1 MiB
-/// (`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`) application payload cap.
-pub const RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// `payload` and `signature` fields serialize as JSON `number[]` arrays (up to
+/// ~4x worst-case expansion when every byte is `>= 100`, plus BRC-103 envelope
+/// and signature metadata), 100 KB rejects application payloads larger than
+/// ~25 KB and 4 MiB can reject worst-case 1 MiB payloads. Setting `max_payload`
+/// to 5 MiB comfortably fits the default 1 MiB
+/// (`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`) application payload cap for all byte
+/// distributions.
+pub const RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Build a [`SocketIoBuilder`] preconfigured with
 /// [`RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES`] so 1 MiB application payloads
 /// encoded as JSON `number[]` are not rejected at the Engine.IO layer.
+#[must_use]
 pub fn recommended_socket_io_builder() -> SocketIoBuilder {
     SocketIo::builder().max_payload(RECOMMENDED_SOCKET_IO_MAX_PAYLOAD_BYTES)
 }
@@ -83,6 +90,7 @@ impl AttachOptions {
     /// Generic BRC-103 mode: forwards all verified application events directly
     /// to [`AppDispatcher`] without intercepting `authenticated`, `joinRoom`,
     /// or `leaveRoom`.
+    #[must_use]
     pub fn generic() -> Self {
         Self {
             built_in_room_verbs: false,
@@ -137,6 +145,11 @@ pub fn attach<W, F, D>(
 /// `ProtoWallet` over the server private key). `dispatcher` receives verified
 /// app events. Configure certificate, identity, connection-limit, and timeout
 /// policies on `server` before calling `attach_with_options`.
+///
+/// Connection registration, `authMessage` listener attachment, and disconnect
+/// listener attachment run in a `socketioxide` connect middleware **before**
+/// the namespace `CONNECT` ack (`40{sid}`) is transmitted, eliminating the
+/// post-connect pipelining race for fast clients (P1-3).
 pub fn attach_with_options<W, F, D>(
     io: &SocketIo,
     server: SharedAuthSocketServer<W>,
@@ -150,42 +163,33 @@ pub fn attach_with_options<W, F, D>(
 {
     let io_handle = io.clone();
     let wallet_factory = Arc::new(wallet_factory);
+    let pending_connections: Arc<Mutex<HashMap<String, ConnectionId>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
-    io.ns("/", move |socket: SocketRef| {
+    let mw_server = server.clone();
+    let mw_wallet_factory = wallet_factory.clone();
+    let mw_pending = pending_connections.clone();
+
+    let connect_handler = (move |socket: SocketRef| {
         let sid = socket.id.to_string();
-        info!(sid = %sid, "authsocket: new Socket.IO connection");
-
-        // Register the BRC-103 session for this socket up front, enforcing
-        // `ConnectionLimits::max_total` before allocating pump resources.
-        let wallet = match wallet_factory() {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                warn!(sid = %sid, error = %e, "authsocket: wallet factory failed — closing socket");
-                server.report_error(
-                    e,
-                    ServerErrorContext {
-                        phase: ServerErrorPhase::Connection,
-                        socket_id: Some(sid.clone()),
-                        event_name: None,
-                    },
-                );
-                socket.disconnect().ok();
-                return;
-            }
-        };
-        let Some(connection_id) = server.try_add_connection(&sid, wallet) else {
-            warn!(sid = %sid, "authsocket: connection limit reached — closing socket");
-            server.report_error(
-                "total connection limit exceeded",
-                ServerErrorContext {
-                    phase: ServerErrorPhase::Connection,
-                    socket_id: Some(sid.clone()),
-                    event_name: None,
-                },
-            );
+        let Some(connection_id) = pending_connections.lock().remove(&sid) else {
+            warn!(sid = %sid, "authsocket: missing pre-registered connection id — closing socket");
             socket.disconnect().ok();
             return;
         };
+
+        // Half-configuration is a connection-time terminal error. Pending
+        // lifetime is bounded inside the transport-agnostic pump.
+        if let Some(authorization) = server.certificate_authorization_for(&connection_id) {
+            if let Some(reason) = authorization.rejection_reason() {
+                warn!(sid = %sid, reason = %reason,
+                    "authsocket: certificate configuration rejected connection — closing socket");
+                if server.remove_connection_if_current(&connection_id) {
+                    socket.disconnect().ok();
+                }
+                return;
+            }
+        }
 
         let Some(receivers) = server.take_pump_receivers_for(&connection_id) else {
             warn!(sid = %sid, "authsocket: connection pump receivers unavailable");
@@ -253,36 +257,60 @@ pub fn attach_with_options<W, F, D>(
         }
         tokio::spawn(run_socket_connection_pump(
             weak_server,
-            socket.clone(),
-            sid.clone(),
+            socket,
+            sid,
             receivers,
             Arc::downgrade(&dispatcher),
             sink,
         ));
+    })
+    .with(move |socket: SocketRef| {
+        let sid = socket.id.to_string();
+        info!(sid = %sid, "authsocket: new Socket.IO connection");
 
-        // Half-configuration is a connection-time terminal error. Pending
-        // lifetime is bounded inside the transport-agnostic pump.
-        if let Some(authorization) = server.certificate_authorization_for(&connection_id) {
-            if let Some(reason) = authorization.rejection_reason() {
-                warn!(sid = %sid, reason = %reason,
-                    "authsocket: certificate configuration rejected connection — closing socket");
-                if server.remove_connection_if_current(&connection_id) {
-                    socket.disconnect().ok();
-                }
-                return;
+        // Register the BRC-103 session for this socket BEFORE socketioxide
+        // sends the namespace CONNECT ack (`40{sid}`), enforcing
+        // `ConnectionLimits::max_total` before allocating pump resources.
+        let wallet = match mw_wallet_factory() {
+            Ok(wallet) => wallet,
+            Err(e) => {
+                warn!(sid = %sid, error = %e, "authsocket: wallet factory failed — rejecting connect");
+                mw_server.report_error(
+                    e.clone(),
+                    ServerErrorContext {
+                        phase: ServerErrorPhase::Connection,
+                        socket_id: Some(sid),
+                        event_name: None,
+                    },
+                );
+                return Err(e);
             }
-        }
+        };
+        let Some(connection_id) = mw_server.try_add_connection(&sid, wallet) else {
+            warn!(sid = %sid, "authsocket: connection limit reached — rejecting connect");
+            mw_server.report_error(
+                "total connection limit exceeded",
+                ServerErrorContext {
+                    phase: ServerErrorPhase::Connection,
+                    socket_id: Some(sid),
+                    event_name: None,
+                },
+            );
+            return Err("total connection limit exceeded".to_string());
+        };
 
-        let server_msg = server.clone();
-        let server_dc = server.clone();
+        let server_msg = mw_server.clone();
+        let server_dc = mw_server.clone();
+        let pending_dc = mw_pending.clone();
         let connection_id_msg = connection_id.clone();
         let connection_id_dc = connection_id.clone();
 
         // --- authMessage (BRC-103 mutual auth + general message routing) ---
         //
-        // The ONLY inbound event the server acts on. Deserialize directly into
-        // `AuthMessage` via `TryData<AuthMessage>` without an intermediate
-        // `serde_json::Value` tree (avoids ~30x heap expansion on large frames).
+        // Installed in middleware BEFORE `40{sid}` is sent so fast clients
+        // pipelining `InitialRequest` immediately after connect never drop a
+        // frame (P1-3). Deserialize directly into `AuthMessage` via
+        // `TryData<AuthMessage>` without an intermediate `serde_json::Value`.
         socket.on(
             AUTH_MESSAGE_EVENT,
             move |socket: SocketRef, TryData(incoming): TryData<AuthMessage>| {
@@ -293,7 +321,8 @@ pub fn attach_with_options<W, F, D>(
                     let incoming = match incoming {
                         Ok(m) => m,
                         Err(e) => {
-                            warn!(sid = %sid, error = %e, "authsocket: invalid authMessage payload");
+                            warn!(sid = %sid, error = %e,
+                                "authsocket: invalid authMessage payload — closing connection");
                             server.report_error(
                                 format!("invalid authMessage payload: {e}"),
                                 ServerErrorContext {
@@ -312,11 +341,24 @@ pub fn attach_with_options<W, F, D>(
                                 )
                                 .await;
                             }
+                            // Fail closed on malformed frames (P1-2).
+                            if server.remove_connection_if_current(&connection_id) {
+                                socket.disconnect().ok();
+                            }
                             return;
                         }
                     };
 
                     server.on_auth_message_for(&connection_id, incoming).await;
+
+                    // Immediate post-frame rejection check (C-6): disconnect
+                    // promptly when handshake cap, queue cap, or certificate
+                    // rejection marks the connection terminal.
+                    if server.is_rejected_for(&connection_id)
+                        && server.remove_connection_if_current(&connection_id)
+                    {
+                        socket.disconnect().ok();
+                    }
                 }
             },
         );
@@ -325,15 +367,22 @@ pub fn attach_with_options<W, F, D>(
         socket.on_disconnect(
             move |socket: SocketRef, reason: socketioxide::socket::DisconnectReason| {
                 let server = server_dc.clone();
+                let pending = pending_dc.clone();
                 let connection_id = connection_id_dc.clone();
                 async move {
                     let sid = socket.id.to_string();
-                    server.remove_connection_if_current(&connection_id);
+                    pending.lock().remove(&sid);
+                    let _ = server.remove_connection_if_current(&connection_id);
                     info!(sid = %sid, reason = ?reason, "authsocket: client disconnected");
                 }
             },
         );
+
+        mw_pending.lock().insert(sid, connection_id);
+        Ok(())
     });
+
+    io.ns("/", connect_handler);
 }
 
 async fn run_socket_connection_pump<W, D>(
@@ -352,7 +401,11 @@ async fn run_socket_connection_pump<W, D>(
         socket.disconnect().ok();
         return;
     };
-    let connection_id = receivers.connection_id().clone();
+    let Some(connection_id) = receivers.connection_id().cloned() else {
+        error!(sid = %sid, "authsocket: pump receivers missing connection id — closing socket");
+        socket.disconnect().ok();
+        return;
+    };
     let emit_socket = socket.clone();
     let emit_sid = sid.clone();
     let pump = server.run_connection_pump(&sid, receivers, move |message| {
@@ -405,11 +458,13 @@ async fn run_connection_pump<W, D>(
     let Some(server) = server.upgrade() else {
         return;
     };
-    let connection_id = receivers.connection_id().clone();
+    let Some(connection_id) = receivers.connection_id().cloned() else {
+        return;
+    };
     let _ = server
         .run_connection_pump(&sid, receivers, |_| async {})
         .await;
-    server.remove_connection_if_current(&connection_id);
+    let _ = server.remove_connection_if_current(&connection_id);
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -504,7 +559,7 @@ async fn handle_verified_event<W>(
             // Confirm with a signed authenticationSuccess (the authsocket
             // contract — never a raw event). Also serves as the keepalive
             // reply that refreshes the client's read deadline.
-            let Some(identity) = server.identity_key(sid) else {
+            let Some(identity) = server.identity_key_for(connection_id) else {
                 warn!(sid = %sid, "authsocket: authenticated event without a verified identity");
                 if options.emit_failure_events {
                     emit_signed_to_socket_for(
@@ -532,7 +587,7 @@ async fn handle_verified_event<W>(
                             "authsocket: keepalive room re-assert rejected — identity mismatch");
                         continue;
                     }
-                    server.join_room_for(connection_id, room_id);
+                    let _ = server.join_room_for(connection_id, room_id);
                 }
             }
             emit_signed_to_socket_for(
@@ -562,7 +617,7 @@ async fn handle_verified_event<W>(
                 return;
             }
             let admitted = server
-                .identity_key(sid)
+                .identity_key_for(connection_id)
                 .is_some_and(|key| owns_room(&key, &room_id));
             if !admitted {
                 warn!(sid = %sid, room = %room_id,
@@ -607,7 +662,9 @@ async fn handle_verified_event<W>(
                 }
                 return;
             }
-            server.leave_room(sid, &room_id);
+            if !server.leave_room_for(connection_id, &room_id) {
+                return;
+            }
             debug!(sid = %sid, room = %room_id, "authsocket: left room");
             emit_signed_to_socket_for(
                 socket,
@@ -712,31 +769,11 @@ where
     }
 }
 
-fn emit_pairs_to_namespace(io: &SocketIo, pairs: &[(String, AuthMessage)], context: &str) -> usize {
-    let mut delivered = 0usize;
-    for (sid, msg) in pairs {
-        let socket = match sid.parse() {
-            Ok(id) => io.of("/").and_then(|ns| ns.get_socket(id)),
-            Err(e) => {
-                warn!(sid = %sid, error = %e,
-                    "authsocket: unparseable socket id in registry");
-                None
-            }
-        };
-        let Some(socket) = socket else { continue };
-        match socket.emit(AUTH_MESSAGE_EVENT, msg) {
-            Ok(()) => delivered += 1,
-            Err(e) => warn!(sid = %sid, target = %context, error = %e,
-                "authsocket: signed emit failed — recipient misses this live push"),
-        }
-    }
-    delivered
-}
-
 /// Sign an app event for every authenticated member of `room_id` and emit each
-/// frame over its socket as soon as its signature completes (streaming fan-out).
+/// frame over its socket as soon as its signature completes (encode-once,
+/// bounded-concurrency streaming fan-out).
 ///
-/// Returns the number of members the signed frame was successfully emitted to.
+/// Returns the number of frames successfully emitted.
 pub async fn emit_signed_to_room<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
@@ -747,12 +784,15 @@ pub async fn emit_signed_to_room<W>(
 where
     W: WalletInterface + Send + Sync + 'static,
 {
+    let Some(ns) = io.of("/") else {
+        return 0;
+    };
     let member_count = server.room_members(room_id).len();
     let mut delivered = 0usize;
     server
         .emit_to_room_streaming(room_id, event_name, data, |sid, msgs| {
             let socket = match sid.parse() {
-                Ok(id) => io.of("/").and_then(|ns| ns.get_socket(id)),
+                Ok(id) => ns.get_socket(id),
                 Err(e) => {
                     warn!(sid = %sid, error = %e,
                         "authsocket: unparseable socket id in room registry");
@@ -779,8 +819,8 @@ where
 }
 
 /// Sign and emit an app event to every authenticated socket belonging to
-/// `identity_key` (TS/Go `sendMessage` parity). Returns the count of frames
-/// successfully emitted.
+/// `identity_key` (TS/Go `sendMessage` parity) via encode-once streaming
+/// fan-out. Returns the count of frames successfully emitted.
 pub async fn emit_signed_to_identity<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
@@ -791,15 +831,36 @@ pub async fn emit_signed_to_identity<W>(
 where
     W: WalletInterface + Send + Sync + 'static,
 {
-    let pairs = server
-        .emit_to_identity(identity_key, event_name, data)
+    let Some(ns) = io.of("/") else {
+        return 0;
+    };
+    let mut delivered = 0usize;
+    server
+        .emit_to_identity_streaming(identity_key, event_name, data, |sid, msgs| {
+            let socket = match sid.parse() {
+                Ok(id) => ns.get_socket(id),
+                Err(e) => {
+                    warn!(sid = %sid, error = %e,
+                        "authsocket: unparseable socket id in registry");
+                    None
+                }
+            };
+            let Some(socket) = socket else { return };
+            for msg in &msgs {
+                match socket.emit(AUTH_MESSAGE_EVENT, msg) {
+                    Ok(()) => delivered += 1,
+                    Err(e) => warn!(sid = %sid, target = %identity_key, error = %e,
+                        "authsocket: signed emit failed — recipient misses this live push"),
+                }
+            }
+        })
         .await;
-    emit_pairs_to_namespace(io, &pairs, identity_key)
+    delivered
 }
 
 /// Sign and emit an app event to every authenticated socket connected to the
-/// server (TS/Go `broadcast` parity). Returns the count of frames successfully
-/// emitted.
+/// server (TS/Go `broadcast` parity) via encode-once streaming fan-out. Returns
+/// the count of frames successfully emitted.
 pub async fn emit_signed_to_all<W>(
     io: &SocketIo,
     server: &AuthSocketServer<W>,
@@ -809,8 +870,31 @@ pub async fn emit_signed_to_all<W>(
 where
     W: WalletInterface + Send + Sync + 'static,
 {
-    let pairs = server.emit_all(event_name, data).await;
-    emit_pairs_to_namespace(io, &pairs, "*")
+    let Some(ns) = io.of("/") else {
+        return 0;
+    };
+    let mut delivered = 0usize;
+    server
+        .emit_all_streaming(event_name, data, |sid, msgs| {
+            let socket = match sid.parse() {
+                Ok(id) => ns.get_socket(id),
+                Err(e) => {
+                    warn!(sid = %sid, error = %e,
+                        "authsocket: unparseable socket id in registry");
+                    None
+                }
+            };
+            let Some(socket) = socket else { return };
+            for msg in &msgs {
+                match socket.emit(AUTH_MESSAGE_EVENT, msg) {
+                    Ok(()) => delivered += 1,
+                    Err(e) => warn!(sid = %sid, target = "*", error = %e,
+                        "authsocket: signed emit failed — recipient misses this live push"),
+                }
+            }
+        })
+        .await;
+    delivered
 }
 
 #[cfg(test)]
