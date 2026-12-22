@@ -114,6 +114,41 @@ const MAX_PENDING_CERTIFICATE_REQUESTS: usize = 32;
 /// [`AuthSocketServer::set_max_handshakes_per_connection`] to disable.
 pub const DEFAULT_MAX_HANDSHAKES_PER_CONNECTION: usize = 8;
 
+/// Default maximum time a newly connected socket has to complete the initial
+/// BRC-103 handshake (proving key possession via a verified general event or
+/// accepted certificate authorization) before being disconnected (P1-7).
+///
+/// Prevents silent post-ACK connections from holding
+/// [`ConnectionLimits::max_total`] slots indefinitely. When a server also
+/// configures a longer `certificate_authorization_timeout`, the default
+/// deadline automatically expands to at least that timeout unless overridden
+/// via [`AuthSocketServer::set_handshake_timeout`].
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default minimum wall-clock interval between time-based post-auth BRC-103
+/// session rotations that earn free rotation credit without consuming a
+/// `max_handshakes` slot (P1-2). Comfortably below the client's 6-hour default
+/// rotation cadence while still blocking rapid handshake floods.
+pub const DEFAULT_MIN_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Default maximum number of distinct rooms a single connection may hold in
+/// `RoomIndex` simultaneously (P0-3). Set to `0` via
+/// [`AuthSocketServer::set_max_rooms_per_connection`] to disable.
+pub const DEFAULT_MAX_ROOMS_PER_CONNECTION: usize = 256;
+
+/// Maximum UTF-8 byte length permitted for a room identifier (P0-3). A BSV
+/// compressed pubkey is 66 hex bytes plus `-` (67 bytes), leaving 189 bytes for
+/// the message-box name while bounding `RoomIndex` key memory.
+pub const MAX_ROOM_ID_BYTES: usize = 256;
+
+/// Why a generation-pinned room join was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomJoinError {
+    ConnectionInactive,
+    InvalidRoomId,
+    LimitExceeded,
+}
+
 /// Decides whether a BRC-103-verified identity may hold a connection
 /// (`rust-mpc#458` D4). Consulted on each connection's first verified event.
 pub type IdentityAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -421,12 +456,26 @@ struct RoomIndex {
 }
 
 impl RoomIndex {
-    fn join(&mut self, socket_id: Arc<str>, room_id: Arc<str>) {
+    fn join_bounded(
+        &mut self,
+        socket_id: Arc<str>,
+        room_id: Arc<str>,
+        max_rooms_per_socket: usize,
+    ) -> bool {
+        if let Some(existing) = self.by_socket.get(&socket_id) {
+            if existing.contains(&room_id) {
+                return true;
+            }
+            if max_rooms_per_socket > 0 && existing.len() >= max_rooms_per_socket {
+                return false;
+            }
+        }
         self.by_room
             .entry(Arc::clone(&room_id))
             .or_default()
             .insert(Arc::clone(&socket_id));
         self.by_socket.entry(socket_id).or_default().insert(room_id);
+        true
     }
 
     fn leave(&mut self, socket_id: &str, room_id: &str) {
@@ -565,6 +614,10 @@ struct Connection<W: WalletInterface + 'static> {
     verified_messages_since_handshake: AtomicUsize,
     /// Snapshotted per-connection replay seen-nonce cap.
     seen_nonce_cap: usize,
+    /// Snapshotted minimum interval for time-based post-auth rotation credit (P1-2).
+    min_rotation_interval: Duration,
+    /// Timestamp of the last accepted handshake or rotation credit grant (P1-2).
+    last_handshake_at: Mutex<Instant>,
     /// Number of concurrent inbound `feed_connection` callers currently in flight
     /// on this connection (bounds backpressure retries under flood).
     in_flight_feeds: AtomicUsize,
@@ -700,6 +753,12 @@ struct TestPumpState {
     _sink: VerifiedEventSink,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeTimeoutSetting {
+    Default,
+    Explicit(Option<Duration>),
+}
+
 /// Owns all authenticated connections + room membership for one server.
 ///
 /// Dropping an `AuthSocketServer` immediately aborts tracked background tasks
@@ -735,7 +794,9 @@ pub struct AuthSocketServer<W: WalletInterface + 'static> {
     session_idle_ttl: RwLock<Option<Duration>>,
     seen_nonce_cap: RwLock<usize>,
     max_handshakes_per_connection: RwLock<usize>,
-    handshake_timeout: RwLock<Option<Duration>>,
+    min_rotation_interval: RwLock<Duration>,
+    max_rooms_per_connection: RwLock<usize>,
+    handshake_timeout: RwLock<HandshakeTimeoutSetting>,
     max_event_payload_bytes: RwLock<usize>,
     fast_fail_on_certificate_error: AtomicBool,
     on_error: Arc<RwLock<Option<ServerErrorHandler>>>,
@@ -778,7 +839,9 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             session_idle_ttl: RwLock::new(None),
             seen_nonce_cap: RwLock::new(DEFAULT_SERVER_SEEN_NONCE_CAP),
             max_handshakes_per_connection: RwLock::new(DEFAULT_MAX_HANDSHAKES_PER_CONNECTION),
-            handshake_timeout: RwLock::new(None),
+            min_rotation_interval: RwLock::new(DEFAULT_MIN_ROTATION_INTERVAL),
+            max_rooms_per_connection: RwLock::new(DEFAULT_MAX_ROOMS_PER_CONNECTION),
+            handshake_timeout: RwLock::new(HandshakeTimeoutSetting::Default),
             max_event_payload_bytes: RwLock::new(DEFAULT_MAX_EVENT_PAYLOAD_BYTES),
             fast_fail_on_certificate_error: AtomicBool::new(false),
             on_error: Arc::new(RwLock::new(None)),
@@ -796,7 +859,8 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
 
     /// Abort server-scoped background tasks, deactivate all live connections
     /// (clearing any registered sinks and waking pumps / authorizer tasks),
-    /// and clear all connection and room registries.
+    /// clear registered server callbacks (breaking any callback -> server
+    /// ownership cycles, P2-11), and clear all connection and room registries.
     pub fn shutdown(&self) {
         {
             let mut tasks = self.background_tasks.lock();
@@ -804,6 +868,11 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                 handle.abort();
             }
         }
+        // Clear callbacks outside `conns` lock so dropping user closures cannot
+        // re-enter `conns` while the map lock is held.
+        let _cleared_listeners: HashMap<u64, Arc<OnCertificatesRequested>> =
+            std::mem::take(&mut *self.certificate_request_listeners.write());
+        let _cleared_on_error: Option<ServerErrorHandler> = self.on_error.write().take();
         let drained: Vec<Arc<Connection<W>>> = {
             let mut conns = self.conns.write();
             let list = conns.by_socket.drain().map(|(_, c)| c).collect();
@@ -832,6 +901,14 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     /// Cap total and per-identity connections (`rust-mpc#458` D4). `0` means
     /// unlimited.
     pub fn set_connection_limits(&self, limits: ConnectionLimits) {
+        if limits.max_total > 0
+            && *self.handshake_timeout.read() == HandshakeTimeoutSetting::Explicit(None)
+        {
+            tracing::warn!(
+                max_total = limits.max_total,
+                "authsocket: ConnectionLimits::max_total configured with handshake_timeout disabled; silent post-ACK sockets can hold slots indefinitely"
+            );
+        }
         *self.connection_limits.write() = limits;
     }
 
@@ -885,10 +962,51 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         *self.max_handshakes_per_connection.write() = max_handshakes;
     }
 
+    /// Configure the minimum wall-clock interval between time-based post-auth
+    /// BRC-103 session rotations that earn free rotation credit without
+    /// consuming a `max_handshakes` slot (default:
+    /// [`DEFAULT_MIN_ROTATION_INTERVAL`]). Snapshotted when each connection is
+    /// added.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero.
+    pub fn set_min_rotation_interval(&self, interval: Duration) {
+        assert!(
+            !interval.is_zero(),
+            "min rotation interval must be non-zero"
+        );
+        *self.min_rotation_interval.write() = interval;
+    }
+
+    /// Configured minimum wall-clock interval for time-based post-auth session
+    /// rotation credit.
+    #[must_use]
+    pub fn min_rotation_interval(&self) -> Duration {
+        *self.min_rotation_interval.read()
+    }
+
+    /// Cap the number of distinct rooms a single connection may hold in
+    /// `RoomIndex` simultaneously (default:
+    /// [`DEFAULT_MAX_ROOMS_PER_CONNECTION`], `0` disables the cap).
+    pub fn set_max_rooms_per_connection(&self, max_rooms: usize) {
+        *self.max_rooms_per_connection.write() = max_rooms;
+    }
+
+    /// Configured per-connection room cap (`0` means unlimited).
+    #[must_use]
+    pub fn max_rooms_per_connection(&self) -> usize {
+        *self.max_rooms_per_connection.read()
+    }
+
     /// Configure a maximum deadline for completing the initial BRC-103
     /// handshake (until a cryptographically verified peer message or accepted
     /// certificate proves peer identity) on subsequently created connections.
-    /// `None` (default) disables the standalone handshake timeout.
+    ///
+    /// Defaults to `Some(DEFAULT_HANDSHAKE_TIMEOUT)` (30s, automatically
+    /// expanding to `certificate_authorization_timeout` when a certificate
+    /// authorizer is configured). Pass `None` to disable the standalone
+    /// handshake timeout explicitly.
     ///
     /// # Panics
     ///
@@ -896,14 +1014,22 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     pub fn set_handshake_timeout(&self, timeout: Option<Duration>) {
         if let Some(d) = timeout {
             assert!(!d.is_zero(), "handshake timeout must be non-zero");
+        } else if self.connection_limits.read().max_total > 0 {
+            tracing::warn!(
+                max_total = self.connection_limits.read().max_total,
+                "authsocket: disabling handshake_timeout while ConnectionLimits::max_total is set allows silent post-ACK sockets to hold slots indefinitely"
+            );
         }
-        *self.handshake_timeout.write() = timeout;
+        *self.handshake_timeout.write() = HandshakeTimeoutSetting::Explicit(timeout);
     }
 
     /// Configured handshake timeout for new connections, if any.
     #[must_use]
     pub fn handshake_timeout(&self) -> Option<Duration> {
-        *self.handshake_timeout.read()
+        match *self.handshake_timeout.read() {
+            HandshakeTimeoutSetting::Default => Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            HandshakeTimeoutSetting::Explicit(timeout) => timeout,
+        }
     }
 
     /// Configure the maximum decoded/encoded application event payload size in
@@ -1096,13 +1222,23 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         let idle_ttl = *self.session_idle_ttl.read();
         let seen_nonce_cap = *self.seen_nonce_cap.read();
         let max_handshakes = *self.max_handshakes_per_connection.read();
+        let min_rotation_interval = *self.min_rotation_interval.read();
         let max_event_payload_bytes = *self.max_event_payload_bytes.read();
-        let handshake_deadline = self.handshake_timeout.read().map(|d| Instant::now() + d);
+        let now = Instant::now();
+        let effective_handshake_timeout = match *self.handshake_timeout.read() {
+            HandshakeTimeoutSetting::Default => Some(if has_authorizer {
+                DEFAULT_HANDSHAKE_TIMEOUT.max(authorization_timeout)
+            } else {
+                DEFAULT_HANDSHAKE_TIMEOUT
+            }),
+            HandshakeTimeoutSetting::Explicit(timeout) => timeout,
+        };
+        let handshake_deadline = effective_handshake_timeout.map(|d| now + d);
         let fast_fail = self.fast_fail_on_certificate_error.load(Ordering::Relaxed);
         let (authorization, certificate_deadline) = match (requested.is_some(), has_authorizer) {
             (_, true) => (
                 CertificateAuthorization::Pending,
-                Some(Instant::now() + authorization_timeout),
+                Some(now + authorization_timeout),
             ),
             (true, false) => {
                 tracing::error!(socket = %socket_id,
@@ -1150,7 +1286,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                             let transitioned =
                                 Self::reject_pending_certificate_response(&conn, err_msg);
                             if transitioned {
-                                conn.notify_released_events(Vec::new());
+                                conn.notify_terminal_rejection();
                             }
                         }
                     }
@@ -1174,6 +1310,8 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                 handshakes: AtomicUsize::new(0),
                 verified_messages_since_handshake: AtomicUsize::new(0),
                 seen_nonce_cap,
+                min_rotation_interval,
+                last_handshake_at: Mutex::new(now),
                 in_flight_feeds: AtomicUsize::new(0),
                 max_handshakes,
                 max_event_payload_bytes,
@@ -1205,6 +1343,22 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                 let authorizer = authorizer.clone();
                 let on_error = on_error_for_cert_auth.clone();
                 Box::pin(async move {
+                    // Pre-check before spawning so repeated CertificateResponse
+                    // frames while already authorized, rejected, inactive, or
+                    // in-flight cannot churn Tokio tasks (P2-4).
+                    let should_spawn = weak_conn.upgrade().is_some_and(|conn| {
+                        conn.active.load(Ordering::Acquire)
+                            && !conn
+                                .certificate_authorizer_in_flight
+                                .load(Ordering::Acquire)
+                            && matches!(
+                                *conn.certificate_authorization.read(),
+                                CertificateAuthorization::Pending
+                            )
+                    });
+                    if !should_spawn {
+                        return Ok(());
+                    }
                     // The SDK awaits this callback under its own short listener
                     // deadline. Policy may legitimately run for minutes, so the
                     // callback transfers ownership to a task that cancels
@@ -1227,29 +1381,58 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         // Listener check, cap re-check, bridge installation, and insertion are
         // one atomic critical section with respect to listen/stop operations,
         // honoring lock order `certificate_request_listeners` -> `conns` -> `rooms`.
-        let listeners = self.certificate_request_listeners.read();
-        let mut conns = self.conns.write();
-        if enforce_max_total {
-            let max_total = self.connection_limits.read().max_total;
-            if max_total > 0
-                && conns.by_socket.len() >= max_total
-                && !conns.by_socket.contains_key(&socket_id)
-            {
-                Self::deactivate_connection(&conn);
-                return None;
+        // Any replaced or rejected `Connection<W>` is deactivated and dropped
+        // strictly AFTER releasing these locks so re-entrant `Drop` impls on
+        // `W` or `VerifiedEventSink` can never deadlock on `conns` (P0-4).
+        let (rejected_conn, replaced_conn) = {
+            let listeners = self.certificate_request_listeners.read();
+            let mut conns = self.conns.write();
+            if enforce_max_total {
+                let max_total = self.connection_limits.read().max_total;
+                if max_total > 0
+                    && conns.by_socket.len() >= max_total
+                    && !conns.by_socket.contains_key(&socket_id)
+                {
+                    (Some(conn), None)
+                } else {
+                    if !listeners.is_empty() {
+                        self.install_certificate_request_bridge(&socket_id, &conn);
+                    }
+                    let replaced = conns.by_socket.get(&socket_id).cloned();
+                    if let Some(replaced) = &replaced {
+                        replaced.active.store(false, Ordering::Release);
+                        conns.unbind_identity_of(&socket_id, replaced);
+                    }
+                    conns.by_socket.insert(Arc::clone(&socket_id), conn);
+                    if replaced.is_some() {
+                        self.remove_room_memberships(&socket_id);
+                    }
+                    (None, replaced)
+                }
+            } else {
+                if !listeners.is_empty() {
+                    self.install_certificate_request_bridge(&socket_id, &conn);
+                }
+                let replaced = conns.by_socket.get(&socket_id).cloned();
+                if let Some(replaced) = &replaced {
+                    replaced.active.store(false, Ordering::Release);
+                    conns.unbind_identity_of(&socket_id, replaced);
+                }
+                conns.by_socket.insert(Arc::clone(&socket_id), conn);
+                if replaced.is_some() {
+                    self.remove_room_memberships(&socket_id);
+                }
+                (None, replaced)
             }
+        };
+        if let Some(rejected) = rejected_conn {
+            Self::deactivate_connection(&rejected);
+            drop(rejected);
+            return None;
         }
-        if !listeners.is_empty() {
-            self.install_certificate_request_bridge(&socket_id, &conn);
-        }
-        let replaced = conns.by_socket.get(&socket_id).cloned();
-        if let Some(replaced) = &replaced {
-            Self::deactivate_connection(replaced);
-            conns.unbind_identity_of(&socket_id, replaced);
-        }
-        conns.by_socket.insert(Arc::clone(&socket_id), conn);
-        if replaced.is_some() {
-            self.remove_room_memberships(&socket_id);
+        if let Some(replaced) = replaced_conn {
+            Self::deactivate_connection(&replaced);
+            drop(replaced);
         }
         Some(id)
     }
@@ -1410,14 +1593,23 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     /// [`Self::remove_connection_if_current`] instead, because socket ids may be
     /// reused before an old callback runs.
     pub fn remove_connection(&self, socket_id: &str) {
-        let mut conns = self.conns.write();
-        if let Some(conn) = conns.by_socket.remove(socket_id) {
+        let removed = {
+            let mut conns = self.conns.write();
+            let conn = conns.by_socket.remove(socket_id);
+            if let Some(conn) = &conn {
+                conn.active.store(false, Ordering::Release);
+                conns.unbind_identity_of(socket_id, conn);
+                maybe_shrink_map(&mut conns.by_socket);
+            }
+            self.remove_room_memberships(socket_id);
+            conn
+        };
+        // Deactivate and drop outside `conns`/`rooms` locks so re-entrant
+        // `Drop` impls on `W` or `VerifiedEventSink` cannot deadlock (P0-4).
+        if let Some(conn) = removed {
             Self::deactivate_connection(&conn);
-            conns.unbind_identity_of(socket_id, &conn);
-            maybe_shrink_map(&mut conns.by_socket);
             drop(conn);
         }
-        self.remove_room_memberships(socket_id);
     }
 
     fn deactivate_connection(conn: &Connection<W>) {
@@ -1439,21 +1631,26 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     /// connection and leaves replacement state untouched.
     #[must_use]
     pub fn remove_connection_if_current(&self, id: &ConnectionId) -> bool {
-        let mut conns = self.conns.write();
-        let removed = match conns.by_socket.get(id.socket_id()) {
-            Some(conn) if conn.id == *id => {
-                Self::deactivate_connection(conn);
-                conns.by_socket.remove(id.socket_id())
-            }
-            _ => None,
+        let removed = {
+            let mut conns = self.conns.write();
+            let removed = match conns.by_socket.get(id.socket_id()) {
+                Some(conn) if conn.id == *id => {
+                    conn.active.store(false, Ordering::Release);
+                    conns.by_socket.remove(id.socket_id())
+                }
+                _ => None,
+            };
+            let Some(conn) = removed else {
+                return false;
+            };
+            conns.unbind_identity_of(id.socket_id(), &conn);
+            maybe_shrink_map(&mut conns.by_socket);
+            self.remove_room_memberships(id.socket_id());
+            conn
         };
-        let Some(conn) = removed else {
-            return false;
-        };
-        conns.unbind_identity_of(id.socket_id(), &conn);
-        maybe_shrink_map(&mut conns.by_socket);
-        drop(conn);
-        self.remove_room_memberships(id.socket_id());
+        // Deactivate and drop outside `conns`/`rooms` locks (P0-4).
+        Self::deactivate_connection(&removed);
+        drop(removed);
         true
     }
 
@@ -1624,7 +1821,13 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         let weak_conn = Arc::downgrade(conn);
         let callback: Arc<OnCertificateRequestReceived> = Arc::new(
             move |identity_key: String, requested: RequestedCertificateSet| {
-                if let Some(conn) = weak_conn.upgrade() {
+                let Some(conn) = weak_conn.upgrade() else {
+                    return;
+                };
+                if !conn.active.load(Ordering::Acquire) || conn.is_rejected() {
+                    return;
+                }
+                {
                     let mut pending = conn.pending_certificate_requests.lock();
                     if pending.buffering {
                         if pending.queue.len() < MAX_PENDING_CERTIFICATE_REQUESTS {
@@ -1661,7 +1864,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             pending.buffering = false;
             std::mem::take(&mut pending.queue)
         };
-        if queued.is_empty() || !conn.active.load(Ordering::Acquire) {
+        if queued.is_empty() || !conn.active.load(Ordering::Acquire) || conn.is_rejected() {
             return;
         }
         let callbacks: Vec<Arc<OnCertificatesRequested>> = self
@@ -1754,33 +1957,82 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             return;
         }
 
+        let mut prev_buffering: Option<bool> = None;
         if msg.message_type == MessageType::InitialRequest {
+            // Defense-in-depth (P1-1): if this socket is already bound to a
+            // BRC-103 session peer identity, reject a foreign `InitialRequest`
+            // fail-closed before it reaches the SDK `Peer` (preventing foreign
+            // session creation or wasted server signing CPU).
+            let bound_mismatch = conn
+                .session_peer_identity_key
+                .read()
+                .as_deref()
+                .is_some_and(|bound| bound != msg.identity_key);
+            if bound_mismatch {
+                let reason = "BRC-103 session identity changed on one socket";
+                tracing::warn!(
+                    socket = %conn.id.socket_id(),
+                    "authsocket: {reason} (inbound initialRequest)"
+                );
+                let _ = Self::reject_session_identity_change(conn);
+                self.report_error(
+                    reason,
+                    ServerErrorContext {
+                        phase: ServerErrorPhase::Authentication,
+                        socket_id: Some(conn.id.socket_id().to_string()),
+                        event_name: None,
+                    },
+                );
+                return;
+            }
             if conn.max_handshakes > 0 {
                 // Legitimate long-lived authenticated sessions rotate BRC-103
                 // nonces periodically so `SessionManager`'s bounded seen-nonce
-                // table stays fresh (M-2). Grant rotation credit only after the
-                // connection has proven key possession and exchanged a
-                // meaningful batch of verified messages since the last
-                // handshake; floods without sustained authenticated traffic
-                // still hit `max_handshakes` fail-closed.
+                // table stays fresh (M-2) and idle/low-traffic sessions can
+                // rotate on the client's wall-clock cadence (P1-2). Grant
+                // rotation credit only after the connection has completed
+                // authentication AND either exchanged a meaningful batch of
+                // verified messages OR waited at least `min_rotation_interval`
+                // since the last handshake. Unauthenticated or rapid handshake
+                // floods still hit `max_handshakes` fail-closed.
                 let rotation_threshold = (conn.seen_nonce_cap / 4).max(1);
-                let earned_rotation_credit = conn.handshake_completed.load(Ordering::Acquire) && {
-                    let mut current = conn
-                        .verified_messages_since_handshake
-                        .load(Ordering::Acquire);
-                    loop {
-                        if current < rotation_threshold {
-                            break false;
-                        }
-                        match conn
+                let mut earned_rotation_credit = false;
+                if conn.handshake_completed.load(Ordering::Acquire) {
+                    let earned_by_count = {
+                        let mut current = conn
                             .verified_messages_since_handshake
-                            .compare_exchange_weak(current, 0, Ordering::AcqRel, Ordering::Acquire)
-                        {
-                            Ok(_) => break true,
-                            Err(observed) => current = observed,
+                            .load(Ordering::Acquire);
+                        loop {
+                            if current < rotation_threshold {
+                                break false;
+                            }
+                            match conn
+                                .verified_messages_since_handshake
+                                .compare_exchange_weak(
+                                    current,
+                                    0,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                Ok(_) => break true,
+                                Err(observed) => current = observed,
+                            }
+                        }
+                    };
+                    if earned_by_count {
+                        *conn.last_handshake_at.lock() = Instant::now();
+                        earned_rotation_credit = true;
+                    } else {
+                        let now = Instant::now();
+                        let mut last = conn.last_handshake_at.lock();
+                        if now.saturating_duration_since(*last) >= conn.min_rotation_interval {
+                            *last = now;
+                            conn.verified_messages_since_handshake
+                                .store(0, Ordering::Release);
+                            earned_rotation_credit = true;
                         }
                     }
-                };
+                }
                 if !earned_rotation_credit {
                     let count = conn.handshakes.fetch_add(1, Ordering::Relaxed) + 1;
                     if count > conn.max_handshakes {
@@ -1806,13 +2058,21 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                         conn.notify_terminal_rejection();
                         return;
                     }
+                    *conn.last_handshake_at.lock() = Instant::now();
                 }
             }
-            // Re-arm certificate-request buffering on every inbound
-            // InitialRequest so re-handshakes also emit InitialResponse before
-            // any certificateResponse produced by an OnCertificatesRequested
-            // listener (Issue #6 Race 1 / P1-10).
-            conn.pending_certificate_requests.lock().buffering = true;
+            // Re-arm certificate-request buffering only for structurally valid
+            // `InitialRequest` frames so malformed requests that never produce
+            // an `InitialResponse` cannot wedge buffering (Issue #6 Race 1 /
+            // P1-3).
+            let valid_initial_request = msg.version == "0.1"
+                && is_valid_identity_key(&msg.identity_key)
+                && msg.initial_nonce.as_deref().is_some_and(|n| !n.is_empty());
+            if valid_initial_request {
+                let mut pending = conn.pending_certificate_requests.lock();
+                prev_buffering = Some(pending.buffering);
+                pending.buffering = true;
+            }
         }
 
         // Enforce bounded inbound backpressure (P1-2). Allow a brief cooperative
@@ -1825,9 +2085,17 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             match conn.handle.try_feed(pending_msg) {
                 Ok(()) => return,
                 Err(err) => match *err {
-                    mpsc::error::TrySendError::Closed(_) => return,
+                    mpsc::error::TrySendError::Closed(_) => {
+                        if let Some(prev) = prev_buffering {
+                            conn.pending_certificate_requests.lock().buffering = prev;
+                        }
+                        return;
+                    }
                     mpsc::error::TrySendError::Full(returned) => {
                         if attempt == FULL_RETRY_YIELDS {
+                            if let Some(prev) = prev_buffering {
+                                conn.pending_certificate_requests.lock().buffering = prev;
+                            }
                             let reason = format!(
                                 "inbound authMessage queue full (max {MAX_PENDING_AUTH_MESSAGES} pending)"
                             );
@@ -2036,8 +2304,8 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                         // `handshake_completed` here: an unsigned
                         // `InitialRequest` triggers `InitialResponse` without
                         // proving key possession (P1-8). Completion happens
-                        // only upon a verified general message or accepted
-                        // certificate authorization.
+                        // only upon an admitted verified general message or
+                        // accepted certificate authorization.
                         self.flush_pending_certificate_requests(&conn);
                     }
                 }
@@ -2050,27 +2318,9 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                 }, if dispatching.is_some() => {
                     dispatching = None;
                 }
-                err = async {
-                    error_rx
-                        .as_mut()
-                        .expect("error_rx branch is guarded")
-                        .recv()
-                        .await
-                }, if error_open && !terminal_close => {
-                    match err {
-                        Some(err) => {
-                            tracing::debug!(
-                                socket = %socket_id,
-                                error = %err.error,
-                                "authsocket: peer background error"
-                            );
-                            if let Some(cb) = on_peer_error.as_ref() {
-                                cb(err.message_type, err.error.to_string());
-                            }
-                        }
-                        None => error_open = false,
-                    }
-                }
+                // Deadlines and terminal/released signals MUST rank strictly
+                // above `outgoing`, `general`, and `error_rx` so peer error or
+                // traffic floods can never starve timeout enforcement (P0-2).
                 _ = async {
                     cert_deadline
                         .as_mut()
@@ -2150,6 +2400,10 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                                 }
                                 match self.admit_released_batch(&conn, batch) {
                                     Ok(events) if !events.is_empty() => {
+                                        conn.handshake_completed.store(true, Ordering::Release);
+                                        conn.verified_messages_since_handshake
+                                            .fetch_add(events.len(), Ordering::Relaxed);
+                                        handshake_deadline = None;
                                         dispatching = Some(event_sink(VerifiedEventBatch::new(
                                             connection_id.clone(),
                                             events,
@@ -2183,7 +2437,22 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                             let message = PeerHandle::<W>::normalize_outbound(*message);
                             let is_initial_response =
                                 message.message_type == MessageType::InitialResponse;
-                            Self::record_outbound_session_peer_identity_for(&conn, &message).await;
+                            let identity_changed =
+                                Self::record_outbound_session_peer_identity_for(&conn, &message)
+                                    .await;
+                            if identity_changed {
+                                self.report_error(
+                                    "BRC-103 session identity changed on one socket",
+                                    ServerErrorContext {
+                                        phase: ServerErrorPhase::Authentication,
+                                        socket_id: Some(socket_id.to_string()),
+                                        event_name: None,
+                                    },
+                                );
+                            }
+                            if identity_changed || conn.is_rejected() {
+                                continue;
+                            }
                             emitting = Some((is_initial_response, Box::pin(emit(message))));
                         }
                         None => outgoing_open = false,
@@ -2222,10 +2491,6 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                                     continue;
                                 }
                             };
-                            conn.handshake_completed.store(true, Ordering::Release);
-                            conn.verified_messages_since_handshake
-                                .fetch_add(1, Ordering::Relaxed);
-                            handshake_deadline = None;
                             match self.admit_verified_event_outcome(
                                 &conn,
                                 VerifiedEvent { sender, event_name, data },
@@ -2272,11 +2537,21 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                                         prefix.append(&mut events);
                                         events = prefix;
                                     }
-                                    if conn.active.load(Ordering::Acquire) && !events.is_empty() {
-                                        dispatching = Some(event_sink(VerifiedEventBatch::new(
-                                            connection_id.clone(),
-                                            events,
-                                        )));
+                                    // Mark handshake complete and credit rotation
+                                    // ONLY after admission succeeds (P1-4): deferred
+                                    // or rejected events must never disarm
+                                    // `handshake_deadline` or earn rotation credit.
+                                    if !events.is_empty() {
+                                        conn.handshake_completed.store(true, Ordering::Release);
+                                        conn.verified_messages_since_handshake
+                                            .fetch_add(events.len(), Ordering::Relaxed);
+                                        handshake_deadline = None;
+                                        if conn.active.load(Ordering::Acquire) {
+                                            dispatching = Some(event_sink(VerifiedEventBatch::new(
+                                                connection_id.clone(),
+                                                events,
+                                            )));
+                                        }
                                     }
                                 }
                                 EventAdmission::Deferred => {}
@@ -2302,30 +2577,62 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                         None => general_open = false,
                     }
                 }
+                err = async {
+                    error_rx
+                        .as_mut()
+                        .expect("error_rx branch is guarded")
+                        .recv()
+                        .await
+                }, if error_open && !terminal_close => {
+                    match err {
+                        Some(err) => {
+                            tracing::debug!(
+                                socket = %socket_id,
+                                error = %err.error,
+                                "authsocket: peer background error"
+                            );
+                            if err.message_type == Some(MessageType::InitialRequest) {
+                                // Clear any re-armed certificate-request buffer if
+                                // the SDK failed to process an InitialRequest and
+                                // will not emit an InitialResponse (P1-3).
+                                self.flush_pending_certificate_requests(&conn);
+                            }
+                            if let Some(cb) = on_peer_error.as_ref() {
+                                cb(err.message_type, err.error.to_string());
+                            }
+                        }
+                        None => error_open = false,
+                    }
+                }
             }
         }
         Ok(())
     }
 
     /// Bind an emitted responder handshake to the identity held by the SDK
-    /// session identified by the nonce this server issued.
+    /// session identified by the nonce this server issued. Returns `true` if
+    /// the session peer identity conflicted with an earlier binding.
     #[cfg(test)]
-    async fn record_outbound_session_peer_identity(&self, socket_id: &str, message: &AuthMessage) {
+    async fn record_outbound_session_peer_identity(
+        &self,
+        socket_id: &str,
+        message: &AuthMessage,
+    ) -> bool {
         let Some(conn) = self.conn(socket_id) else {
-            return;
+            return false;
         };
-        Self::record_outbound_session_peer_identity_for(&conn, message).await;
+        Self::record_outbound_session_peer_identity_for(&conn, message).await
     }
 
     async fn record_outbound_session_peer_identity_for(
         conn: &Connection<W>,
         message: &AuthMessage,
-    ) {
+    ) -> bool {
         if message.message_type != MessageType::InitialResponse {
-            return;
+            return false;
         }
         let Some(session_nonce) = message.initial_nonce.as_deref() else {
-            return;
+            return false;
         };
         if let Some(identity_key) = conn
             .handle
@@ -2333,8 +2640,9 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             .session_peer_identity_for(session_nonce)
             .await
         {
-            Self::record_session_peer_identity(conn, identity_key);
+            return Self::record_session_peer_identity(conn, identity_key);
         }
+        false
     }
 
     /// Apply authorization state to one SDK-verified general event.
@@ -2400,7 +2708,43 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         Self::reject_pending_with_deferred(conn, &mut deferred, reason)
     }
 
-    fn record_session_peer_identity(conn: &Connection<W>, identity_key: String) {
+    /// Unconditionally reject a connection whose BRC-103 session peer identity
+    /// changed across handshakes (`NotRequired`, `Pending`, or `Accepted`),
+    /// preserving the per-connection lock order (`deferred_events` ->
+    /// `certificate_authorization` -> `identity_key`) and never holding
+    /// `session_peer_identity_key` (P1-1).
+    fn reject_session_identity_change(conn: &Connection<W>) -> bool {
+        conn.identity_rejected.store(true, Ordering::Release);
+        let transitioned = {
+            let mut deferred = conn.deferred_events.lock();
+            let mut authorization = conn.certificate_authorization.write();
+            let changed = !matches!(*authorization, CertificateAuthorization::Rejected { .. });
+            if changed {
+                *authorization = CertificateAuthorization::Rejected {
+                    identity_key: conn
+                        .identity_key
+                        .read()
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason: "BRC-103 session identity changed on one socket".into(),
+                };
+                conn.certificate_authorizer_in_flight
+                    .store(false, Ordering::SeqCst);
+                deferred.clear();
+            }
+            changed
+        };
+        {
+            let mut pending = conn.pending_certificate_requests.lock();
+            pending.buffering = false;
+            pending.queue.clear();
+        }
+        conn.notify_terminal_rejection();
+        transitioned
+    }
+
+    fn record_session_peer_identity(conn: &Connection<W>, identity_key: String) -> bool {
         // Never call a transition while holding the session lock. In
         // particular, rejection takes deferred_events; authorize takes its
         // session snapshot before deferred_events, so nesting these would
@@ -2416,14 +2760,9 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             }
         };
         if identity_changed {
-            let transitioned = Self::reject_pending_certificate_response(
-                conn,
-                "BRC-103 session identity changed on one socket".into(),
-            );
-            if transitioned {
-                conn.notify_terminal_rejection();
-            }
+            let _ = Self::reject_session_identity_change(conn);
         }
+        identity_changed
     }
 
     fn reject_pending_with_deferred(
@@ -2772,34 +3111,66 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     /// per-connection handlers so a late join cannot outlive disconnect.
     ///
     /// Refuses unregistered socket ids (acquires `conns` read lock before
-    /// `rooms` write lock) so phantom memberships cannot leak.
+    /// `rooms` write lock), empty or oversized room ids (> [`MAX_ROOM_ID_BYTES`]),
+    /// and rooms beyond [`Self::max_rooms_per_connection`].
     pub fn join_room(&self, socket_id: impl Into<String>, room_id: impl Into<String>) {
+        let room_id = room_id.into();
+        if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
+            return;
+        }
         let socket_id = socket_id.into();
+        let max_rooms = *self.max_rooms_per_connection.read();
         let conns = self.conns.read();
         let Some(conn) = conns.by_socket.get(socket_id.as_str()) else {
             return;
         };
         let sid = conn.id.socket_id_arc();
-        self.rooms.write().join(sid, Arc::from(room_id.into()));
+        let _ = self
+            .rooms
+            .write()
+            .join_bounded(sid, Arc::from(room_id), max_rooms);
     }
 
-    /// Generation-pinned room join: acquires `conns` read lock before `rooms`
-    /// write lock (matching the server lock order) and refuses to insert if the
-    /// connection has already been removed or superseded.
-    #[must_use]
-    pub fn join_room_for(&self, id: &ConnectionId, room_id: impl Into<String>) -> bool {
+    /// Generation-pinned room join returning the specific rejection reason
+    /// (inactive connection, empty/oversized room id, or per-connection room
+    /// cap exceeded) so `server_io` can emit exact `joinFailed` reasons (P0-3).
+    pub(crate) fn try_join_room_for(
+        &self,
+        id: &ConnectionId,
+        room_id: impl Into<String>,
+    ) -> Result<(), RoomJoinError> {
+        let room_id = room_id.into();
+        if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
+            return Err(RoomJoinError::InvalidRoomId);
+        }
+        let max_rooms = *self.max_rooms_per_connection.read();
         let conns = self.conns.read();
         let is_live = conns
             .by_socket
             .get(id.socket_id())
             .is_some_and(|c| c.id == *id && c.active.load(Ordering::Acquire) && !c.is_rejected());
         if !is_live {
-            return false;
+            return Err(RoomJoinError::ConnectionInactive);
         }
-        self.rooms
+        if self
+            .rooms
             .write()
-            .join(id.socket_id_arc(), Arc::from(room_id.into()));
-        true
+            .join_bounded(id.socket_id_arc(), Arc::from(room_id), max_rooms)
+        {
+            Ok(())
+        } else {
+            Err(RoomJoinError::LimitExceeded)
+        }
+    }
+
+    /// Generation-pinned room join: acquires `conns` read lock before `rooms`
+    /// write lock (matching the server lock order) and refuses to insert if the
+    /// connection has already been removed/superseded, if `room_id` is empty
+    /// or exceeds [`MAX_ROOM_ID_BYTES`], or if [`Self::max_rooms_per_connection`]
+    /// would be exceeded.
+    #[must_use]
+    pub fn join_room_for(&self, id: &ConnectionId, room_id: impl Into<String>) -> bool {
+        self.try_join_room_for(id, room_id).is_ok()
     }
 
     pub fn leave_room(&self, socket_id: &str, room_id: &str) {
@@ -2832,6 +3203,17 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
             .get(room_id)
             .map(|m| m.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default()
+    }
+
+    /// Number of sockets currently joined to `room_id` in `O(1)` without
+    /// allocating a `Vec<String>` (P2-1).
+    #[must_use]
+    pub fn room_member_count(&self, room_id: &str) -> usize {
+        self.rooms
+            .read()
+            .by_room
+            .get(room_id)
+            .map_or(0, HashSet::len)
     }
 
     /// All room ids that `socket_id` currently belongs to (TS/Go `getRooms` parity).
@@ -2914,7 +3296,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     ) -> usize
     where
         W: Send + Sync,
-        F: FnMut(String, Vec<AuthMessage>),
+        F: FnMut(&str, Vec<AuthMessage>),
     {
         if members.is_empty() {
             return 0;
@@ -2968,7 +3350,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                     if !msgs.is_empty() {
                         delivered += 1;
                     }
-                    on_signed(sid.to_string(), msgs);
+                    on_signed(sid.as_ref(), msgs);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -3003,7 +3385,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     {
         let mut out = Vec::with_capacity(members.len());
         self.stream_sign_for_members(members, event_name, data, context_label, |sid, msgs| {
-            out.extend(msgs.into_iter().map(|m| (sid.clone(), m)));
+            out.extend(msgs.into_iter().map(|m| (sid.to_string(), m)));
         })
         .await;
         out
@@ -3021,7 +3403,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     ) -> usize
     where
         W: Send + Sync,
-        F: FnMut(String, Vec<AuthMessage>),
+        F: FnMut(&str, Vec<AuthMessage>),
     {
         let members = self.snapshot_room_emittable(room_id);
         self.stream_sign_for_members(members, event_name, data, room_id, on_signed)
@@ -3039,7 +3421,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     ) -> usize
     where
         W: Send + Sync,
-        F: FnMut(String, Vec<AuthMessage>),
+        F: FnMut(&str, Vec<AuthMessage>),
     {
         let members = self.snapshot_identity_emittable(identity_key);
         self.stream_sign_for_members(members, event_name, data, identity_key, on_signed)
@@ -3056,7 +3438,7 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
     ) -> usize
     where
         W: Send + Sync,
-        F: FnMut(String, Vec<AuthMessage>),
+        F: FnMut(&str, Vec<AuthMessage>),
     {
         let members = self.snapshot_all_emittable();
         self.stream_sign_for_members(members, event_name, data, "*", on_signed)
@@ -3227,6 +3609,9 @@ mod tests {
             let state = state.as_mut().expect("test pump state");
             if let Some(error_rx) = state.receivers.error_rx.as_mut() {
                 while let Ok(err) = error_rx.try_recv() {
+                    if err.message_type == Some(MessageType::InitialRequest) {
+                        self.flush_pending_certificate_requests(&conn);
+                    }
                     if let Some(cb) = state.receivers.on_peer_error.as_ref() {
                         cb(err.message_type, err.error.to_string());
                     }
@@ -3236,8 +3621,12 @@ mod tests {
             while let Ok(message) = state.receivers.outgoing.try_recv() {
                 let message = PeerHandle::<ProtoWallet>::normalize_outbound(*message);
                 let is_initial_response = message.message_type == MessageType::InitialResponse;
-                self.record_outbound_session_peer_identity(sid, &message)
+                let identity_changed = self
+                    .record_outbound_session_peer_identity(sid, &message)
                     .await;
+                if identity_changed || conn.is_rejected() {
+                    continue;
+                }
                 outbound.push(message);
                 if is_initial_response {
                     self.flush_pending_certificate_requests(&conn);
@@ -3248,6 +3637,11 @@ mod tests {
                 while let Ok(batch) = rx.try_recv() {
                     if !conn.is_rejected() {
                         if let Ok(admitted) = self.admit_released_batch(&conn, batch) {
+                            if !admitted.is_empty() {
+                                conn.handshake_completed.store(true, Ordering::Release);
+                                conn.verified_messages_since_handshake
+                                    .fetch_add(admitted.len(), Ordering::Relaxed);
+                            }
                             events.extend(admitted);
                         }
                     }
@@ -3255,17 +3649,20 @@ mod tests {
             }
             while let Ok((sender, payload)) = state.receivers.general.try_recv() {
                 if let Some((event_name, data)) = decode_event(&payload) {
-                    conn.handshake_completed.store(true, Ordering::Release);
-                    conn.verified_messages_since_handshake
-                        .fetch_add(1, Ordering::Relaxed);
-                    events.extend(self.admit_verified_event(
+                    let admitted = self.admit_verified_event(
                         sid,
                         VerifiedEvent {
                             sender,
                             event_name,
                             data,
                         },
-                    ));
+                    );
+                    if !admitted.is_empty() {
+                        conn.handshake_completed.store(true, Ordering::Release);
+                        conn.verified_messages_since_handshake
+                            .fetch_add(admitted.len(), Ordering::Relaxed);
+                        events.extend(admitted);
+                    }
                 }
             }
             while let Ok(event) = state.released_rx.try_recv() {
@@ -5935,6 +6332,450 @@ mod tests {
             weak_conn.strong_count(),
             0,
             "Connection must be completely dropped with zero residual strong refs"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_index_enforces_max_rooms_and_length_bounds() {
+        let server = AuthSocketServer::<ProtoWallet>::new();
+        server.set_max_rooms_per_connection(2);
+        assert_eq!(server.max_rooms_per_connection(), 2);
+
+        let cid = server.add_connection("sock-rooms", wallet(0x11));
+
+        // Empty and oversized room IDs are rejected as InvalidRoomId.
+        assert_eq!(
+            server.try_join_room_for(&cid, ""),
+            Err(RoomJoinError::InvalidRoomId)
+        );
+        let oversized = "a".repeat(MAX_ROOM_ID_BYTES + 1);
+        assert_eq!(
+            server.try_join_room_for(&cid, &oversized),
+            Err(RoomJoinError::InvalidRoomId)
+        );
+        // Exact boundary length is accepted.
+        let exact = "b".repeat(MAX_ROOM_ID_BYTES);
+        assert_eq!(server.try_join_room_for(&cid, &exact), Ok(()));
+        assert_eq!(server.try_join_room_for(&cid, "room-2"), Ok(()));
+        assert_eq!(server.room_member_count(&exact), 1);
+        assert_eq!(server.room_member_count("room-2"), 1);
+
+        // Idempotent re-join of an already-joined room succeeds even at cap.
+        assert_eq!(server.try_join_room_for(&cid, "room-2"), Ok(()));
+
+        // Third distinct room fails with LimitExceeded.
+        assert_eq!(
+            server.try_join_room_for(&cid, "room-3"),
+            Err(RoomJoinError::LimitExceeded)
+        );
+        assert!(!server.join_room_for(&cid, "room-3"));
+        assert_eq!(server.room_member_count("room-3"), 0);
+        assert_eq!(server.rooms_of("sock-rooms").len(), 2);
+
+        // Leaving one room frees a slot.
+        assert!(server.leave_room_for(&cid, "room-2"));
+        assert_eq!(server.room_member_count("room-2"), 0);
+        assert_eq!(server.try_join_room_for(&cid, "room-3"), Ok(()));
+        assert_eq!(server.room_member_count("room-3"), 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_key_rehandshake_rejected_fail_closed_across_auth_states() {
+        let alice = identity_for_scalar(0x22).await;
+        let bob = identity_for_scalar(0x33).await;
+
+        // Case 1: NotRequired connection bound to Alice receives Bob InitialRequest.
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        let cid = server.add_connection("sock-notreq", wallet(0x11));
+        let conn = server.conn_for_id(&cid).expect("conn");
+        *conn.session_peer_identity_key.write() = Some(alice.clone());
+
+        let emitted = Arc::new(Mutex::new(Vec::<AuthMessage>::new()));
+        let emitted_cb = emitted.clone();
+        let empty_batches = Arc::new(AtomicUsize::new(0));
+        let empty_cb = empty_batches.clone();
+        let sink: VerifiedEventSink = Arc::new(move |batch| {
+            let empty_cb = empty_cb.clone();
+            Box::pin(async move {
+                if batch.events.is_empty() {
+                    empty_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        assert!(server.set_verified_event_sink_for(&cid, &sink));
+        let receivers = server.take_pump_receivers_for(&cid).expect("receivers");
+        let pump_server = server.clone();
+        let pump = tokio::spawn(async move {
+            pump_server
+                .run_connection_pump("sock-notreq", receivers, move |msg| {
+                    let emitted_cb = emitted_cb.clone();
+                    async move {
+                        emitted_cb.lock().push(msg);
+                    }
+                })
+                .await
+        });
+
+        let bob_req = AuthMessage {
+            version: "0.1".into(),
+            message_type: MessageType::InitialRequest,
+            identity_key: bob.clone(),
+            nonce: None,
+            your_nonce: None,
+            initial_nonce: Some("NONCE_BOB".into()),
+            certificates: None,
+            requested_certificates: None,
+            payload: None,
+            signature: None,
+        };
+        server.on_auth_message_for(&cid, bob_req).await;
+
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("pump must exit promptly on foreign key re-handshake")
+            .expect("pump task ok")
+            .expect("pump result ok");
+
+        assert!(conn.is_rejected(), "connection must be terminally rejected");
+        assert!(
+            matches!(
+                *conn.certificate_authorization.read(),
+                CertificateAuthorization::Rejected { ref reason, .. }
+                    if reason.contains("session identity changed")
+            ),
+            "NotRequired connection must transition to Rejected on foreign session key"
+        );
+        assert!(
+            emitted.lock().is_empty(),
+            "server must not emit an InitialResponse for a foreign identity"
+        );
+        assert!(empty_batches.load(Ordering::SeqCst) >= 1);
+
+        // Case 2: Accepted connection transitions to Rejected via record_session_peer_identity.
+        let server2 = AuthSocketServer::<ProtoWallet>::new();
+        let cid2 = server2.add_connection("sock-accepted", wallet(0x11));
+        let conn2 = server2.conn_for_id(&cid2).expect("conn2");
+        *conn2.session_peer_identity_key.write() = Some(alice.clone());
+        *conn2.certificate_authorization.write() = CertificateAuthorization::Accepted {
+            identity_key: alice,
+        };
+        assert!(AuthSocketServer::record_session_peer_identity(&conn2, bob));
+        assert!(conn2.is_rejected());
+        assert!(matches!(
+            *conn2.certificate_authorization.read(),
+            CertificateAuthorization::Rejected { .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_based_rotation_credit_allows_low_traffic_rotation_and_blocks_floods() {
+        let server = AuthSocketServer::<ProtoWallet>::new();
+        server.set_max_handshakes_per_connection(2);
+        server.set_min_rotation_interval(Duration::from_secs(60));
+        server.set_handshake_timeout(None);
+
+        let cid = server.add_connection("sock-rotate", wallet(0x11));
+        let conn = server.conn_for_id(&cid).expect("conn");
+        let alice = identity_for_scalar(0x22).await;
+
+        let make_req = |nonce: &str| AuthMessage {
+            version: "0.1".into(),
+            message_type: MessageType::InitialRequest,
+            identity_key: alice.clone(),
+            nonce: None,
+            your_nonce: None,
+            initial_nonce: Some(nonce.into()),
+            certificates: None,
+            requested_certificates: None,
+            payload: None,
+            signature: None,
+        };
+
+        // Mark authenticated (zero general messages since handshake).
+        conn.handshake_completed.store(true, Ordering::Release);
+
+        // First two rapid handshakes consume the 2 max_handshakes slots.
+        server.on_auth_message_for(&cid, make_req("N1")).await;
+        server.on_auth_message_for(&cid, make_req("N2")).await;
+        assert!(!conn.is_rejected());
+        assert_eq!(conn.handshakes.load(Ordering::Relaxed), 2);
+
+        // Advance past min_rotation_interval: low-traffic rotation earns free credit!
+        tokio::time::advance(Duration::from_secs(61)).await;
+        server.on_auth_message_for(&cid, make_req("N3")).await;
+        assert!(
+            !conn.is_rejected(),
+            "post-auth rotation after min_rotation_interval must succeed without hitting cap"
+        );
+        assert_eq!(conn.handshakes.load(Ordering::Relaxed), 2);
+
+        // An immediate follow-up flood before min_rotation_interval elapses
+        // again has no credit and fails closed at max_handshakes.
+        server.on_auth_message_for(&cid, make_req("N4")).await;
+        assert!(
+            conn.is_rejected(),
+            "rapid post-auth flood without traffic or interval must still fail closed"
+        );
+
+        // Unauthenticated connection never earns time-based credit even after advancing time.
+        let cid_unauth = server.add_connection("sock-unauth", wallet(0x11));
+        let conn_unauth = server.conn_for_id(&cid_unauth).expect("conn_unauth");
+        server
+            .on_auth_message_for(&cid_unauth, make_req("U1"))
+            .await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        server
+            .on_auth_message_for(&cid_unauth, make_req("U2"))
+            .await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        server
+            .on_auth_message_for(&cid_unauth, make_req("U3"))
+            .await;
+        assert!(
+            conn_unauth.is_rejected(),
+            "unauthenticated connection must never earn time-based rotation credit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn error_rx_flood_cannot_starve_handshake_deadline() {
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        server.set_handshake_timeout(Some(Duration::from_millis(200)));
+
+        let cid = server.add_connection("sock-err-flood", wallet(0x11));
+        let empty_batches = Arc::new(AtomicUsize::new(0));
+        let empty_cb = empty_batches.clone();
+        let sink: VerifiedEventSink = Arc::new(move |batch| {
+            let empty_cb = empty_cb.clone();
+            Box::pin(async move {
+                if batch.events.is_empty() {
+                    empty_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        assert!(server.set_verified_event_sink_for(&cid, &sink));
+        let mut receivers = server.take_pump_receivers_for(&cid).expect("receivers");
+
+        // Replace `error_rx` with a flooded channel carrying continuous errors.
+        let (err_tx, err_rx) = mpsc::channel(64);
+        receivers.error_rx = Some(err_rx);
+        let flooder = tokio::spawn(async move {
+            loop {
+                let err = bsv::auth::peer::BackgroundError {
+                    message_type: None,
+                    request_id: None,
+                    error: AuthError::InvalidMessage("synthetic peer error flood".into()),
+                };
+                if err_tx.send(err).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pump_server = server.clone();
+        let pump = tokio::spawn(async move {
+            pump_server
+                .run_connection_pump("sock-err-flood", receivers, |_| async {})
+                .await
+        });
+
+        // Advance past handshake_deadline while the error channel is saturated.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("handshake_deadline must not be starved by error_rx flood")
+            .expect("pump task ok")
+            .expect("pump result ok");
+        flooder.abort();
+
+        assert!(empty_batches.load(Ordering::SeqCst) >= 1);
+        assert!(server.conn_for_id(&cid).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_deferred_event_does_not_disarm_handshake_deadline_and_malformed_initial_request_does_not_wedge_buffering(
+    ) {
+        // Part A (P1-3): malformed InitialRequest must not re-arm buffering.
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        let cid = server.add_connection("sock-malformed-req", wallet(0x11));
+        let conn = server.conn_for_id(&cid).expect("conn");
+        server.flush_pending_certificate_requests(&conn);
+        assert!(!conn.pending_certificate_requests.lock().buffering);
+
+        let bad_req = AuthMessage {
+            version: "9.9".into(),
+            message_type: MessageType::InitialRequest,
+            identity_key: "not-a-pubkey".into(),
+            nonce: None,
+            your_nonce: None,
+            initial_nonce: None,
+            certificates: None,
+            requested_certificates: None,
+            payload: None,
+            signature: None,
+        };
+        server.on_auth_message_for(&cid, bad_req).await;
+        assert!(
+            !conn.pending_certificate_requests.lock().buffering,
+            "malformed InitialRequest must not wedge certificate-request buffering"
+        );
+
+        // Part B (P1-4): verified general event deferred under Pending cert auth
+        // must NOT set handshake_completed or disarm an explicit handshake_timeout.
+        let server2 = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        server2.set_certificates_to_request(RequestedCertificateSet::default());
+        server2.set_certificate_authorization_timeout(Duration::from_secs(60));
+        server2.set_handshake_timeout(Some(Duration::from_millis(300)));
+        server2.set_certificate_authorizer(|_, _| async {
+            std::future::pending::<CertificateAuthorizationDecision>().await
+        });
+
+        let cid2 = server2.add_connection("sock-pending-deferred", wallet(0x11));
+        let conn2 = server2.conn_for_id(&cid2).expect("conn2");
+        let dispatched_non_empty = Arc::new(AtomicUsize::new(0));
+        let empty_batches = Arc::new(AtomicUsize::new(0));
+        let dne_cb = dispatched_non_empty.clone();
+        let empty_cb = empty_batches.clone();
+        let sink: VerifiedEventSink = Arc::new(move |batch| {
+            let dne_cb = dne_cb.clone();
+            let empty_cb = empty_cb.clone();
+            Box::pin(async move {
+                if batch.events.is_empty() {
+                    empty_cb.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    dne_cb.fetch_add(batch.events.len(), Ordering::SeqCst);
+                }
+            })
+        });
+        assert!(server2.set_verified_event_sink_for(&cid2, &sink));
+        let mut receivers = server2.take_pump_receivers_for(&cid2).expect("receivers");
+
+        // Inject a synthetic verified general event while cert auth is Pending.
+        let (gen_tx, gen_rx) = mpsc::channel(8);
+        receivers.general = gen_rx;
+        let alice = identity_for_scalar(0x22).await;
+        gen_tx
+            .send((alice, encode_event("ping", &json!({ "n": 1 }))))
+            .await
+            .expect("send general");
+
+        let pump_server = server2.clone();
+        let pump = tokio::spawn(async move {
+            pump_server
+                .run_connection_pump("sock-pending-deferred", receivers, |_| async {})
+                .await
+        });
+
+        // Give the pump a turn to process and defer the event.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !conn2.handshake_completed.load(Ordering::Acquire),
+            "deferred event under Pending cert auth must not mark handshake_completed"
+        );
+        assert_eq!(
+            conn2
+                .verified_messages_since_handshake
+                .load(Ordering::Relaxed),
+            0,
+            "deferred event must not earn rotation credit"
+        );
+
+        // Advance past the 300ms handshake_timeout; it must still fire!
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("explicit handshake_timeout must still fire after deferred event")
+            .expect("pump task ok")
+            .expect("pump result ok");
+
+        assert_eq!(dispatched_non_empty.load(Ordering::SeqCst), 0);
+        assert!(empty_batches.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn reentrant_drop_during_remove_or_replace_does_not_deadlock() {
+        struct ReentrantDropGuard {
+            server: Arc<AuthSocketServer<ProtoWallet>>,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for ReentrantDropGuard {
+            fn drop(&mut self) {
+                // Re-entering `conns` and `rooms` locks from Drop would deadlock
+                // if `remove_connection*` or replacement still held `conns.write()`.
+                let _ = self.server.connection_count();
+                let _ = self.server.room_member_count("any");
+                self.server.remove_connection("nonexistent-reentrant");
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let install_reentrant_sink = |cid: &ConnectionId| {
+            let guard = ReentrantDropGuard {
+                server: server.clone(),
+                dropped: dropped.clone(),
+            };
+            let sink: VerifiedEventSink = Arc::new(move |_batch| {
+                let _keep = &guard;
+                Box::pin(async {})
+            });
+            assert!(server.set_verified_event_sink_for(cid, &sink));
+        };
+
+        // 1. remove_connection_if_current
+        let cid1 = server.add_connection("sock-reentrant-1", wallet(0x11));
+        install_reentrant_sink(&cid1);
+        assert!(server.remove_connection_if_current(&cid1));
+
+        // 2. remove_connection
+        let cid2 = server.add_connection("sock-reentrant-2", wallet(0x11));
+        install_reentrant_sink(&cid2);
+        server.remove_connection("sock-reentrant-2");
+
+        // 3. replacement via add_connection with same socket_id
+        let cid3 = server.add_connection("sock-reentrant-3", wallet(0x11));
+        install_reentrant_sink(&cid3);
+        let _cid3_new = server.add_connection("sock-reentrant-3", wallet(0x11));
+
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_clears_callbacks_and_breaks_cycles() {
+        let server = Arc::new(AuthSocketServer::<ProtoWallet>::new());
+        let probe_err = Arc::new(());
+        let weak_err = Arc::downgrade(&probe_err);
+        let probe_cert = Arc::new(());
+        let weak_cert = Arc::downgrade(&probe_cert);
+
+        server.set_on_error(Arc::new(move |_, _| {
+            let _keep = &probe_err;
+        }));
+        server.listen_for_certificates_requested(Arc::new(move |_, _, _| {
+            let _keep = &probe_cert;
+        }));
+
+        assert_eq!(weak_err.strong_count(), 1);
+        assert_eq!(weak_cert.strong_count(), 1);
+
+        server.shutdown();
+
+        assert_eq!(
+            weak_err.strong_count(),
+            0,
+            "shutdown must clear on_error callback"
+        );
+        assert_eq!(
+            weak_cert.strong_count(),
+            0,
+            "shutdown must clear certificate_request_listeners"
         );
     }
 }

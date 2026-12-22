@@ -39,8 +39,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::peer_session::{PeerPumpReceivers, VerifiedEvent};
 use crate::server::{
-    maybe_shrink_map, AuthSocketServer, ConnectionId, ServerErrorContext, ServerErrorPhase,
-    SharedAuthSocketServer, VerifiedEventSink,
+    maybe_shrink_map, AuthSocketServer, ConnectionId, RoomJoinError, ServerErrorContext,
+    ServerErrorPhase, SharedAuthSocketServer, VerifiedEventSink, MAX_ROOM_ID_BYTES,
 };
 use crate::wire::AUTH_MESSAGE_EVENT;
 
@@ -265,10 +265,13 @@ pub fn attach_with_options<W, F, D>(
 {
     let wallet_factory = Arc::new(wallet_factory);
     let pending_connections: PendingConnections = Arc::new(Mutex::new(HashMap::new()));
-    let pending_ttl = options
-        .pending_connect_ttl
-        .or_else(|| server.handshake_timeout())
-        .unwrap_or(DEFAULT_PENDING_CONNECT_TTL);
+    let pending_ttl = options.pending_connect_ttl.unwrap_or_else(|| {
+        server
+            .handshake_timeout()
+            .map_or(DEFAULT_PENDING_CONNECT_TTL, |ht| {
+                ht.min(DEFAULT_PENDING_CONNECT_TTL)
+            })
+    });
     let reaper_started = Arc::new(AtomicBool::new(false));
     ensure_pending_reaper_started(&reaper_started, &server, &pending_connections, pending_ttl);
 
@@ -496,6 +499,14 @@ pub fn attach_with_options<W, F, D>(
             },
         );
 
+        // Record the pending entry BEFORE registering `on_disconnect` so an
+        // immediate pre-ACK disconnect cannot race ahead of insertion and leave
+        // an orphaned entry behind until the reaper runs (P2-10).
+        mw_pending.lock().insert(
+            connection_id.socket_id_arc(),
+            (connection_id, tokio::time::Instant::now()),
+        );
+
         // --- disconnect ---
         socket.on_disconnect(
             move |socket: SocketRef, reason: socketioxide::socket::DisconnectReason| {
@@ -518,10 +529,6 @@ pub fn attach_with_options<W, F, D>(
             },
         );
 
-        mw_pending.lock().insert(
-            connection_id.socket_id_arc(),
-            (connection_id, tokio::time::Instant::now()),
-        );
         Ok(())
     });
 
@@ -718,11 +725,25 @@ async fn handle_verified_event<W>(
             };
             // Presence self-heal: the keepalive carries the rooms the client
             // believes it belongs to; re-assert each membership (same own-room
-            // rule as joinRoom, and generation-pinned join_room_for is
-            // idempotent).
+            // rule as joinRoom, bounded by `MAX_ROOM_ID_BYTES` and
+            // `max_rooms_per_connection`, P0-3).
             if let Some(rooms) = ev.data.get("rooms").and_then(Value::as_array) {
-                for room_id in rooms.iter().filter_map(Value::as_str) {
-                    if room_id.is_empty() {
+                let max_rooms = server.max_rooms_per_connection();
+                let room_iter_limit = if max_rooms > 0 {
+                    max_rooms
+                } else {
+                    rooms.len()
+                };
+                if rooms.len() > room_iter_limit {
+                    warn!(
+                        sid = %sid,
+                        requested = rooms.len(),
+                        cap = room_iter_limit,
+                        "authsocket: keepalive rooms array exceeds per-connection cap; truncating"
+                    );
+                }
+                for room_id in rooms.iter().take(room_iter_limit).filter_map(Value::as_str) {
+                    if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
                         continue;
                     }
                     if !owns_room(&identity, room_id) {
@@ -730,7 +751,18 @@ async fn handle_verified_event<W>(
                             "authsocket: keepalive room re-assert rejected — identity mismatch");
                         continue;
                     }
-                    let _ = server.join_room_for(connection_id, room_id);
+                    match server.try_join_room_for(connection_id, room_id) {
+                        Ok(()) | Err(RoomJoinError::InvalidRoomId) => {}
+                        Err(RoomJoinError::LimitExceeded) => {
+                            warn!(
+                                sid = %sid,
+                                cap = max_rooms,
+                                "authsocket: keepalive room re-assert hit per-connection room cap"
+                            );
+                            break;
+                        }
+                        Err(RoomJoinError::ConnectionInactive) => return,
+                    }
                 }
             }
             emit_signed_to_socket_for(
@@ -745,8 +777,13 @@ async fn handle_verified_event<W>(
         }
         "joinRoom" => {
             let room_id = ev.data.as_str().unwrap_or("").to_string();
-            if room_id.is_empty() {
-                warn!(sid = %sid, "authsocket: joinRoom with empty room id");
+            if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
+                warn!(
+                    sid = %sid,
+                    len = room_id.len(),
+                    max = MAX_ROOM_ID_BYTES,
+                    "authsocket: joinRoom with invalid room id"
+                );
                 if options.emit_failure_events {
                     emit_signed_to_socket_for(
                         socket,
@@ -777,8 +814,40 @@ async fn handle_verified_event<W>(
                 }
                 return;
             }
-            if !server.join_room_for(connection_id, &room_id) {
-                return;
+            match server.try_join_room_for(connection_id, &room_id) {
+                Ok(()) => {}
+                Err(RoomJoinError::InvalidRoomId) => {
+                    if options.emit_failure_events {
+                        emit_signed_to_socket_for(
+                            socket,
+                            server,
+                            connection_id,
+                            "joinFailed",
+                            &serde_json::json!({ "reason": "Invalid room ID" }),
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                Err(RoomJoinError::LimitExceeded) => {
+                    warn!(
+                        sid = %sid,
+                        cap = server.max_rooms_per_connection(),
+                        "authsocket: joinRoom rejected — per-connection room limit exceeded"
+                    );
+                    if options.emit_failure_events {
+                        emit_signed_to_socket_for(
+                            socket,
+                            server,
+                            connection_id,
+                            "joinFailed",
+                            &serde_json::json!({ "reason": "Room limit exceeded" }),
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                Err(RoomJoinError::ConnectionInactive) => return,
             }
             debug!(sid = %sid, room = %room_id, "authsocket: joined room");
             emit_signed_to_socket_for(
@@ -930,7 +999,7 @@ where
     let Some(ns) = io.of("/") else {
         return 0;
     };
-    let member_count = server.room_members(room_id).len();
+    let member_count = server.room_member_count(room_id);
     let mut delivered = 0usize;
     server
         .emit_to_room_streaming(room_id, event_name, data, |sid, msgs| {

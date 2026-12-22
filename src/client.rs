@@ -621,15 +621,40 @@ enum SignError {
     /// Callers re-encode the payload once and retry signing without further
     /// reactive rotation.
     RotatedRetry,
-    /// Unrecoverable signing or rotation error.
+    /// Unrecoverable signing error (does not imply local payload validation).
     Fatal(String),
+    /// Terminal rotation or security failure (e.g., server identity mismatch
+    /// during session rotation or rotation timeout) requiring immediate client
+    /// teardown so the connection cannot continue on a compromised or wedged
+    /// session.
+    Terminal(String),
 }
 
-impl SignError {
+/// Error returned by [`sign_event_with_retry`], distinguishing local payload
+/// validation errors (safe to return without tearing down a healthy socket)
+/// from terminal rotation/security failures (which tear down the socket).
+#[derive(Debug)]
+enum SignOutcomeError {
+    NonTerminal(String),
+    Terminal(String),
+}
+
+impl SignOutcomeError {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
     fn into_message(self) -> String {
         match self {
-            Self::RotatedRetry => "session rotation retry exhausted".to_string(),
-            Self::Fatal(msg) => msg,
+            Self::NonTerminal(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for SignOutcomeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonTerminal(msg) | Self::Terminal(msg) => f.write_str(msg),
         }
     }
 }
@@ -651,6 +676,10 @@ struct SessionRotationState {
     session_nonce: Arc<str>,
     messages_since_rotation: usize,
     last_rotated_at: tokio::time::Instant,
+    /// Latch set on the first terminal rotation failure so queued `rotate_lock`
+    /// waiters fail fast instead of serially waiting another `rotate_timeout`
+    /// each (P1-9).
+    failed_reason: Option<String>,
 }
 
 struct SessionSignerConfig {
@@ -661,9 +690,12 @@ struct SessionSignerConfig {
     rotate_timeout: Duration,
     last_inbound_ms: Arc<AtomicU64>,
     rotation_count: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
     on_rotated: Arc<dyn Fn(&str) + Send + Sync>,
+    on_terminal_failure: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rotate_peer_session<W>(
     peer: &Peer<W>,
     expected_server_key: &str,
@@ -672,36 +704,46 @@ async fn rotate_peer_session<W>(
     rotation_state: &SyncMutex<SessionRotationState>,
     rotation_count: &AtomicU64,
     on_rotated: &(dyn Fn(&str) + Send + Sync),
+    on_terminal_failure: &(dyn Fn() + Send + Sync),
 ) -> Result<Arc<str>, String>
 where
     W: WalletInterface + Send + Sync + 'static,
 {
-    let new_session = tokio::time::timeout(rotate_timeout, peer.get_authenticated_session(""))
-        .await
-        .map_err(|_| {
-            format!(
-                "BRC-103 session rotation timed out after {}s",
-                rotate_timeout.as_secs_f64()
-            )
-        })?
-        .map_err(|e| format!("BRC-103 session rotation failed: {e}"))?;
-    if new_session.peer_identity_key != expected_server_key {
-        return Err(format!(
-            "server identity key changed during session rotation: expected {expected_server_key}, got {}",
-            new_session.peer_identity_key
-        ));
+    let result: Result<Arc<str>, String> = async {
+        let new_session = tokio::time::timeout(rotate_timeout, peer.get_authenticated_session(""))
+            .await
+            .map_err(|_| {
+                format!(
+                    "BRC-103 session rotation timed out after {}s",
+                    rotate_timeout.as_secs_f64()
+                )
+            })?
+            .map_err(|e| format!("BRC-103 session rotation failed: {e}"))?;
+        if new_session.peer_identity_key != expected_server_key {
+            return Err(format!(
+                "server identity key changed during session rotation: expected {expected_server_key}, got {}",
+                new_session.peer_identity_key
+            ));
+        }
+        last_inbound.store(now_ms(), Ordering::SeqCst);
+        on_rotated(&new_session.session_nonce);
+        let new_nonce: Arc<str> = Arc::from(new_session.session_nonce);
+        {
+            let mut st = rotation_state.lock();
+            st.session_nonce = Arc::clone(&new_nonce);
+            st.messages_since_rotation = 0;
+            st.last_rotated_at = tokio::time::Instant::now();
+        }
+        rotation_count.fetch_add(1, Ordering::Relaxed);
+        Ok(new_nonce)
     }
-    last_inbound.store(now_ms(), Ordering::SeqCst);
-    on_rotated(&new_session.session_nonce);
-    let new_nonce: Arc<str> = Arc::from(new_session.session_nonce);
-    {
-        let mut st = rotation_state.lock();
-        st.session_nonce = Arc::clone(&new_nonce);
-        st.messages_since_rotation = 0;
-        st.last_rotated_at = tokio::time::Instant::now();
+    .await;
+
+    if let Err(ref err) = result {
+        rotation_state.lock().failed_reason = Some(err.clone());
+        on_terminal_failure();
     }
-    rotation_count.fetch_add(1, Ordering::Relaxed);
-    Ok(new_nonce)
+    result
 }
 
 fn build_session_signer<W>(peer: Arc<Peer<W>>, config: SessionSignerConfig) -> Signer
@@ -713,6 +755,7 @@ where
         session_nonce: Arc::from(config.initial_session_nonce),
         messages_since_rotation: 0,
         last_rotated_at: tokio::time::Instant::now(),
+        failed_reason: None,
     }));
     let rotate_lock = Arc::new(tokio::sync::Mutex::new(()));
     let rotation_threshold = config.rotation_threshold;
@@ -720,7 +763,9 @@ where
     let rotate_timeout = config.rotate_timeout;
     let last_inbound_for_signer = config.last_inbound_ms;
     let rotation_count_for_signer = config.rotation_count;
+    let dead_for_signer = config.dead;
     let on_rotated = config.on_rotated;
+    let on_terminal_failure = config.on_terminal_failure;
 
     Arc::new(move |payload: Vec<u8>, allow_reactive_rotation: bool| {
         let peer = peer.clone();
@@ -729,7 +774,9 @@ where
         let rotate_lock = Arc::clone(&rotate_lock);
         let last_inbound = Arc::clone(&last_inbound_for_signer);
         let rotation_count = Arc::clone(&rotation_count_for_signer);
+        let dead = Arc::clone(&dead_for_signer);
         let on_rotated = Arc::clone(&on_rotated);
+        let on_terminal_failure = Arc::clone(&on_terminal_failure);
 
         Box::pin(async move {
             // Hot path: read the pinned `Arc<str>` session nonce and evaluate
@@ -739,6 +786,12 @@ where
             // async `RwLock` twice or clone the 66-byte identity string.
             let (mut nonce, needs_proactive) = {
                 let st = rotation_state.lock();
+                if let Some(ref reason) = st.failed_reason {
+                    return Err(SignError::Terminal(reason.clone()));
+                }
+                if dead.load(Ordering::SeqCst) {
+                    return Err(SignError::Terminal("socket is disconnected".into()));
+                }
                 let proactive = allow_reactive_rotation && {
                     let msg_due =
                         rotation_threshold > 0 && st.messages_since_rotation >= rotation_threshold;
@@ -753,6 +806,12 @@ where
                 let _rot_guard = rotate_lock.lock().await;
                 let (latest_nonce, still_proactive) = {
                     let st = rotation_state.lock();
+                    if let Some(ref reason) = st.failed_reason {
+                        return Err(SignError::Terminal(reason.clone()));
+                    }
+                    if dead.load(Ordering::SeqCst) {
+                        return Err(SignError::Terminal("socket is disconnected".into()));
+                    }
                     let msg_due =
                         rotation_threshold > 0 && st.messages_since_rotation >= rotation_threshold;
                     let time_due = !rotation_interval.is_zero()
@@ -768,9 +827,10 @@ where
                         &rotation_state,
                         &rotation_count,
                         on_rotated.as_ref(),
+                        on_terminal_failure.as_ref(),
                     )
                     .await
-                    .map_err(SignError::Fatal)?;
+                    .map_err(SignError::Terminal)?;
                 } else {
                     nonce = latest_nonce;
                 }
@@ -798,7 +858,16 @@ where
                     }
 
                     let _rot_guard = rotate_lock.lock().await;
-                    let latest_nonce = Arc::clone(&rotation_state.lock().session_nonce);
+                    let latest_nonce = {
+                        let st = rotation_state.lock();
+                        if let Some(ref reason) = st.failed_reason {
+                            return Err(SignError::Terminal(reason.clone()));
+                        }
+                        if dead.load(Ordering::SeqCst) {
+                            return Err(SignError::Terminal("socket is disconnected".into()));
+                        }
+                        Arc::clone(&st.session_nonce)
+                    };
                     let still_missing = Arc::ptr_eq(&latest_nonce, &nonce)
                         || peer
                             .session_peer_identity_for(&latest_nonce)
@@ -813,9 +882,10 @@ where
                             &rotation_state,
                             &rotation_count,
                             on_rotated.as_ref(),
+                            on_terminal_failure.as_ref(),
                         )
                         .await
-                        .map_err(SignError::Fatal)?;
+                        .map_err(SignError::Terminal)?;
                     }
                     Err(SignError::RotatedRetry)
                 }
@@ -827,20 +897,27 @@ where
 async fn sign_event_with_retry<F>(
     signer: &Signer,
     mut build_payload: F,
-) -> Result<AuthMessage, String>
+) -> Result<AuthMessage, SignOutcomeError>
 where
     F: FnMut() -> Result<Vec<u8>, String>,
 {
-    let payload = build_payload()?;
+    let payload = build_payload().map_err(SignOutcomeError::NonTerminal)?;
     match (signer)(payload, true).await {
         Ok(signed) => Ok(signed),
         Err(SignError::RotatedRetry) => {
-            let retry_payload = build_payload()?;
+            let retry_payload = build_payload().map_err(SignOutcomeError::NonTerminal)?;
             (signer)(retry_payload, false)
                 .await
-                .map_err(SignError::into_message)
+                .map_err(|err| match err {
+                    SignError::RotatedRetry => {
+                        SignOutcomeError::Terminal("session rotation retry exhausted".into())
+                    }
+                    SignError::Fatal(msg) => SignOutcomeError::NonTerminal(msg),
+                    SignError::Terminal(msg) => SignOutcomeError::Terminal(msg),
+                })
         }
-        Err(SignError::Fatal(msg)) => Err(msg),
+        Err(SignError::Fatal(msg)) => Err(SignOutcomeError::NonTerminal(msg)),
+        Err(SignError::Terminal(msg)) => Err(SignOutcomeError::Terminal(msg)),
     }
 }
 
@@ -918,6 +995,18 @@ fn fire_disconnect_once(state: &SharedDisconnectState, on_error: &Option<ClientE
     }
 }
 
+/// Maximum number of concurrent certificate provider tasks retained on a client
+/// (P1-6). Combined with single-flight deduplication this prevents unbounded
+/// provider task growth across session rotations or repeated requests.
+const MAX_PROVIDER_TASKS: usize = 4;
+
+/// Maximum pending room-join records tracked for `joinFailed` cleanup (P2-9).
+const MAX_PENDING_ROOM_JOINS: usize = 64;
+
+/// Cooldown between `Event::Error`-triggered keepalive wakeups so transport
+/// error bursts cannot spam signed `authenticated` probes (P2-7).
+const ERROR_PROBE_COOLDOWN_MS: u64 = 1_000;
+
 /// Unified, idempotent teardown controller shared by `ConnectAbortGuard`,
 /// `AuthSocketClient::disconnect`, `AuthSocketClient::drop`, the read-deadline
 /// watchdog, keepalive, dispatcher, and socket close handlers (M-1, M-7).
@@ -939,6 +1028,7 @@ struct ClientTeardown {
     fallback: Arc<SyncMutex<Option<FallbackHandler>>>,
     disconnect_state: SharedDisconnectState,
     joined_rooms: Arc<SyncMutex<HashSet<String>>>,
+    pending_joins: Arc<SyncMutex<VecDeque<String>>>,
     signer: SyncMutex<Option<Signer>>,
     peer_cleanup: SyncMutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
@@ -969,14 +1059,18 @@ impl ClientTeardown {
         tasks.push(handle);
     }
 
-    fn push_provider_task(&self, handle: tokio::task::AbortHandle) {
+    fn push_provider_task(&self, handle: tokio::task::AbortHandle) -> bool {
         let mut tasks = self.provider_tasks.lock();
         tasks.retain(|h| !h.is_finished());
-        if self.terminated.load(Ordering::Acquire) || self.dead.load(Ordering::SeqCst) {
+        if self.terminated.load(Ordering::Acquire)
+            || self.dead.load(Ordering::SeqCst)
+            || tasks.len() >= MAX_PROVIDER_TASKS
+        {
             handle.abort();
-            return;
+            return false;
         }
         tasks.push(handle);
+        true
     }
 
     fn terminate(&self, spawn_socket_disconnect: bool) {
@@ -986,7 +1080,10 @@ impl ClientTeardown {
         self.transport_error.notify_waiters();
         self.handshake_gate.close();
 
-        if let Some(cleanup) = self.peer_cleanup.lock().take() {
+        // Extract before running so Edition 2021 temporary lifetime rules do
+        // not keep `self.peer_cleanup` locked across `cleanup()` (P1-8).
+        let cleanup = self.peer_cleanup.lock().take();
+        if let Some(cleanup) = cleanup {
             cleanup();
         }
         let _dropped_signer = self.signer.lock().take();
@@ -1010,6 +1107,7 @@ impl ClientTeardown {
         *self.handlers.lock() = HashMap::new();
         *self.fallback.lock() = None;
         *self.joined_rooms.lock() = HashSet::new();
+        *self.pending_joins.lock() = VecDeque::new();
 
         fire_disconnect_once(&self.disconnect_state, &self.on_error);
         self.disconnect_state.lock().handlers = Vec::new();
@@ -1486,6 +1584,9 @@ pub struct AuthSocketClient {
     /// Rooms currently joined (idempotency on join_room; re-asserted in every
     /// keepalive probe so hub-side membership self-heals).
     joined_rooms: Arc<SyncMutex<HashSet<String>>>,
+    /// FIFO queue of in-flight `joinRoom` requests so a server `joinFailed`
+    /// reply evicts the rejected room instead of re-asserting it forever (P2-9).
+    pending_joins: Arc<SyncMutex<VecDeque<String>>>,
     /// True once authenticated AND the socket is live.
     connected: Arc<AtomicBool>,
     /// DEATH LATCH — set (never cleared) the moment any component declares the
@@ -1640,9 +1741,13 @@ impl AuthSocketClient {
             Arc::new(SyncMutex::new(DisconnectState::default()));
         let joined_rooms: Arc<SyncMutex<HashSet<String>>> =
             Arc::new(SyncMutex::new(HashSet::new()));
+        let pending_joins: Arc<SyncMutex<VecDeque<String>>> =
+            Arc::new(SyncMutex::new(VecDeque::new()));
         let connected = Arc::new(AtomicBool::new(false));
         let dead = Arc::new(AtomicBool::new(false));
         let last_inbound_ms = Arc::new(AtomicU64::new(now_ms()));
+        let last_error_probe_ms = Arc::new(AtomicU64::new(0));
+        let initial_handshake_complete = Arc::new(AtomicBool::new(false));
         let certificate_requested = Arc::new(AtomicBool::new(false));
         let pinned_server_key: Arc<parking_lot::RwLock<Option<String>>> =
             Arc::new(parking_lot::RwLock::new(None));
@@ -1665,6 +1770,7 @@ impl AuthSocketClient {
         let (handshake_abort_tx, mut handshake_abort_rx) = watch::channel::<Option<String>>(None);
 
         let transport_error: Arc<Notify> = Arc::new(Notify::new());
+        let last_error_probe_cb = last_error_probe_ms.clone();
 
         let conn_clone = connected.clone();
         let conn_close_clone = connected.clone();
@@ -1881,6 +1987,7 @@ impl AuthSocketClient {
             })
             .on(Event::Error, move |payload, _socket| {
                 let wake = transport_error_cb.clone();
+                let last_probe = last_error_probe_cb.clone();
                 let on_error = on_error_transport.clone();
                 async move {
                     report_client_error(
@@ -1891,7 +1998,27 @@ impl AuthSocketClient {
                             event_name: None,
                         },
                     );
-                    wake.notify_one();
+                    // Debounce error-triggered keepalive probes so rapid
+                    // Event::Error bursts do not spam signed probes (P2-7).
+                    let now = now_ms();
+                    let mut prev = last_probe.load(Ordering::Acquire);
+                    loop {
+                        if prev != 0 && now.saturating_sub(prev) < ERROR_PROBE_COOLDOWN_MS {
+                            break;
+                        }
+                        match last_probe.compare_exchange_weak(
+                            prev,
+                            now.max(1),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                wake.notify_one();
+                                break;
+                            }
+                            Err(observed) => prev = observed,
+                        }
+                    }
                 }
                 .boxed()
             })
@@ -1913,6 +2040,7 @@ impl AuthSocketClient {
             fallback: fallback.clone(),
             disconnect_state: disconnect_state.clone(),
             joined_rooms: joined_rooms.clone(),
+            pending_joins: pending_joins.clone(),
             signer: SyncMutex::new(None),
             peer_cleanup: SyncMutex::new(None),
             tasks: SyncMutex::new(Vec::new()),
@@ -1987,6 +2115,7 @@ impl AuthSocketClient {
         let mut peer_errors = peer.on_error().expect("on_error take-once: fresh Peer");
         let on_error_peer = options.on_error.clone();
         let handshake_abort_peer = handshake_abort_tx.clone();
+        let handshake_complete_peer = initial_handshake_complete.clone();
         guard.push_task(tokio::spawn(async move {
             while let Some(background) = peer_errors.recv().await {
                 let err_text = background.error.to_string();
@@ -2004,6 +2133,7 @@ impl AuthSocketClient {
                     },
                 );
                 if expects_server_certificates
+                    && !handshake_complete_peer.load(Ordering::Acquire)
                     && (background.message_type == Some(MessageType::CertificateResponse)
                         || err_text.to_ascii_lowercase().contains("certificate")
                         || err_text.to_ascii_lowercase().contains("certifier"))
@@ -2018,16 +2148,28 @@ impl AuthSocketClient {
 
         // Provider mode takes control of the SDK callback before the handshake.
         // Capture ONLY `Weak<Peer>` and `Weak<ClientTeardown>` to break the
-        // `Peer -> callback -> Arc<Peer>` reference cycle (M-1), track spawned
-        // tasks for abort on disconnect/drop, and bound provider futures with
-        // `authentication_success_timeout` (M-7).
+        // `Peer -> callback -> Arc<Peer>` reference cycle (M-1), deduplicate
+        // concurrent invocations + skip redundant rotation re-provisioning
+        // (P1-6), track spawned tasks for abort on disconnect/drop, and bound
+        // provider futures with `authentication_success_timeout` (M-7).
         let (certificate_result_tx, mut certificate_result_rx) = mpsc::channel(1);
         let cert_requested_cb_id = if let Some(provider) = certificate_provider.clone() {
+            struct InFlightFlagGuard(Arc<AtomicBool>);
+            impl Drop for InFlightFlagGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
             let weak_peer = Arc::downgrade(&peer);
             let weak_teardown = Arc::downgrade(&teardown);
             let requested_flag = certificate_requested.clone();
             let on_error_provider = options.on_error.clone();
             let provider_timeout = options.authentication_success_timeout;
+            let in_flight = Arc::new(AtomicBool::new(false));
+            let last_provisioned: Arc<SyncMutex<Option<(String, RequestedCertificateSet)>>> =
+                Arc::new(SyncMutex::new(None));
+            let handshake_complete_provider = initial_handshake_complete.clone();
             Some(peer.listen_for_certificates_requested(Arc::new(move |verifier, requested| {
                 requested_flag.store(true, Ordering::SeqCst);
                 let Some(td) = weak_teardown.upgrade() else {
@@ -2036,11 +2178,46 @@ impl AuthSocketClient {
                 if td.dead.load(Ordering::SeqCst) {
                     return;
                 }
+                // On post-connect session rotations the server re-sends its
+                // configured `requested_certificates` in `InitialResponse`, but
+                // server certificate authorization is connection-scoped. Skip
+                // redundant re-provisioning for the exact same verified peer +
+                // requested certificate set (P1-6).
+                if handshake_complete_provider.load(Ordering::Acquire) {
+                    let already_sent = last_provisioned.lock().as_ref().is_some_and(
+                        |(prev_verifier, prev_req)| {
+                            prev_verifier == &verifier
+                                && prev_req.certifiers == requested.certifiers
+                                && prev_req.types == requested.types
+                        },
+                    );
+                    if already_sent {
+                        tracing::debug!(
+                            verifier = %verifier,
+                            "authsocket client: skipping redundant certificate provisioning on session rotation"
+                        );
+                        return;
+                    }
+                }
+                if in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    tracing::debug!(
+                        verifier = %verifier,
+                        "authsocket client: certificate provisioning already in flight; skipping duplicate request"
+                    );
+                    return;
+                }
+                let in_flight_guard = InFlightFlagGuard(Arc::clone(&in_flight));
                 let provider = provider.clone();
                 let weak_peer = weak_peer.clone();
                 let result_tx = certificate_result_tx.clone();
                 let on_error_provider = on_error_provider.clone();
+                let last_provisioned_task = Arc::clone(&last_provisioned);
+                let requested_for_record = requested.clone();
                 let handle = tokio::spawn(async move {
+                    let _in_flight_guard = in_flight_guard;
                     // P1-11: Isolate panics both in provider future creation
                     // and while polling the provider future so handshake never
                     // hangs waiting on a panicked task, and bound total
@@ -2081,10 +2258,17 @@ impl AuthSocketClient {
                         };
                         match provider_result {
                             Ok(certificates) => match weak_peer.upgrade() {
-                                Some(peer) => peer
-                                    .send_certificate_response(&verifier, certificates)
-                                    .await
-                                    .map_err(|error| error.to_string()),
+                                Some(peer) => {
+                                    let sent = peer
+                                        .send_certificate_response(&verifier, certificates)
+                                        .await
+                                        .map_err(|error| error.to_string());
+                                    if sent.is_ok() {
+                                        *last_provisioned_task.lock() =
+                                            Some((verifier.clone(), requested_for_record));
+                                    }
+                                    sent
+                                }
                                 None => Err("peer dropped before certificate response could be sent".into()),
                             },
                             Err(error) => Err(error),
@@ -2111,7 +2295,7 @@ impl AuthSocketClient {
                     };
                     let _ = result_tx.try_send(result);
                 });
-                td.push_provider_task(handle.abort_handle());
+                let _ = td.push_provider_task(handle.abort_handle());
             })))
         } else {
             None
@@ -2160,12 +2344,16 @@ impl AuthSocketClient {
 
         // Establish the BRC-103 session FIRST and derive the authoritative
         // server identity key & session nonce directly from the verified
-        // PeerSession (PR #5 / P0-1 & P0-2, plus P1-4 fast-fail on close).
+        // PeerSession (PR #5 / P0-1 & P0-2, plus P1-4 fast-fail on close and
+        // P1-5 timeout against silent tarpits).
         let session = tokio::select! {
             biased;
-            res = peer.get_authenticated_session("") => match res {
-                Ok(session) => session,
-                Err(e) => {
+            res = tokio::time::timeout(
+                options.authentication_success_timeout,
+                peer.get_authenticated_session(""),
+            ) => match res {
+                Ok(Ok(session)) => session,
+                Ok(Err(e)) => {
                     guard.abort_now().await;
                     let message = if certificate_requested.load(Ordering::SeqCst)
                         && !certificate_provider_configured
@@ -2181,6 +2369,13 @@ impl AuthSocketClient {
                         e.to_string()
                     };
                     return Err(ClientError::Handshake(message));
+                }
+                Err(_) => {
+                    guard.abort_now().await;
+                    return Err(ClientError::Handshake(format!(
+                        "BRC-103 handshake timed out after {}s",
+                        options.authentication_success_timeout.as_secs_f64()
+                    )));
                 }
             },
             reason = wait_handshake_abort(&mut handshake_abort_rx) => {
@@ -2281,6 +2476,7 @@ impl AuthSocketClient {
         // with proactive + lazy reactive BRC-103 session rotation (M-2).
         let signer: Signer = {
             let transport_for_signer = transport.clone();
+            let weak_teardown_for_signer = Arc::downgrade(&teardown);
             build_session_signer(
                 peer.clone(),
                 SessionSignerConfig {
@@ -2291,8 +2487,14 @@ impl AuthSocketClient {
                     rotate_timeout: options.authentication_success_timeout,
                     last_inbound_ms: last_inbound_ms.clone(),
                     rotation_count: session_rotation_count.clone(),
+                    dead: dead.clone(),
                     on_rotated: Arc::new(move |new_nonce: &str| {
                         transport_for_signer.notify_handshake_completed(new_nonce);
+                    }),
+                    on_terminal_failure: Arc::new(move || {
+                        if let Some(td) = weak_teardown_for_signer.upgrade() {
+                            td.terminate(true);
+                        }
                     }),
                 },
             )
@@ -2310,6 +2512,8 @@ impl AuthSocketClient {
             let handlers = handlers.clone();
             let fallback = fallback.clone();
             let connected_for_dispatch = connected.clone();
+            let joined_rooms_dispatch = joined_rooms.clone();
+            let pending_joins_dispatch = pending_joins.clone();
             let last_inbound_for_dispatch = last_inbound_ms.clone();
             let expected_sender = server_identity_key.clone();
             let max_bytes = options.max_event_payload_bytes;
@@ -2386,6 +2590,31 @@ impl AuthSocketClient {
                                     let _ = tx.send(Err(reason.clone()));
                                 }
                                 trip_handshake_abort(&handshake_abort_dispatch, reason);
+                            } else if event_name == "joinedRoom" {
+                                if let Some(confirmed) =
+                                    data.get("roomId").and_then(Value::as_str)
+                                {
+                                    let mut pending = pending_joins_dispatch.lock();
+                                    if let Some(pos) =
+                                        pending.iter().position(|r| r == confirmed)
+                                    {
+                                        pending.remove(pos);
+                                    }
+                                }
+                            } else if event_name == "joinFailed" {
+                                // Evict rejected room so keepalive does not
+                                // re-assert a rejected membership forever (P2-9).
+                                let rejected_room = data
+                                    .get("roomId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or_else(|| pending_joins_dispatch.lock().pop_front());
+                                if let Some(rejected_room) = rejected_room {
+                                    let mut rooms = joined_rooms_dispatch.lock();
+                                    if rooms.remove(&rejected_room) {
+                                        maybe_shrink_set(&mut rooms);
+                                    }
+                                }
                             }
 
                             // Snapshot matching handlers and remove any `once`
@@ -2407,20 +2636,44 @@ impl AuthSocketClient {
                             };
 
                             let panicked = if !matched.is_empty() {
+                                // Move `data` (and `sender_key`) into the final
+                                // handler to avoid cloning large JSON trees in
+                                // the common single-handler case (P2-8).
                                 let mut panic_msg = None;
-                                for cb in matched {
+                                let mut data_opt = Some(data);
+                                let mut sender_opt = Some(sender_key);
+                                let mut iter = matched.into_iter().peekable();
+                                while let Some(cb) = iter.next() {
+                                    let is_last = iter.peek().is_none();
+                                    let ev_data = if is_last {
+                                        data_opt.take().expect("data present for last handler")
+                                    } else {
+                                        data_opt
+                                            .as_ref()
+                                            .expect("data present for non-last handler")
+                                            .clone()
+                                    };
                                     let res = match cb {
                                         RegisteredCallback::Data(h) => {
-                                            let data_clone = data.clone();
                                             std::panic::catch_unwind(AssertUnwindSafe(move || {
-                                                h(data_clone);
+                                                h(ev_data);
                                             }))
                                         }
                                         RegisteredCallback::Verified(h) => {
+                                            let ev_sender = if is_last {
+                                                sender_opt
+                                                    .take()
+                                                    .expect("sender present for last handler")
+                                            } else {
+                                                sender_opt
+                                                    .as_ref()
+                                                    .expect("sender present for non-last handler")
+                                                    .clone()
+                                            };
                                             let ev = VerifiedEvent {
-                                                sender: sender_key.clone(),
+                                                sender: ev_sender,
                                                 event_name: event_name.clone(),
-                                                data: data.clone(),
+                                                data: ev_data,
                                             };
                                             std::panic::catch_unwind(AssertUnwindSafe(move || {
                                                 h(ev);
@@ -2437,9 +2690,8 @@ impl AuthSocketClient {
                                 panic_msg
                             } else if let Some(f) = fallback.lock().clone() {
                                 let ev_name = event_name.clone();
-                                let data_clone = data.clone();
                                 std::panic::catch_unwind(AssertUnwindSafe(move || {
-                                    f(ev_name, data_clone);
+                                    f(ev_name, data);
                                 }))
                                 .err()
                                 .map(|p| panic_payload_message(p.as_ref()).to_string())
@@ -2508,7 +2760,7 @@ impl AuthSocketClient {
                 Ok(signed) => signed,
                 Err(e) => {
                     guard.abort_now().await;
-                    return Err(ClientError::Handshake(e));
+                    return Err(ClientError::Handshake(e.into_message()));
                 }
             };
             if let Err(e) = emit_auth_message(&client, &auth_msg).await {
@@ -2526,6 +2778,7 @@ impl AuthSocketClient {
                 let rooms_for_keepalive = joined_rooms.clone();
                 let transport_error_keepalive = transport_error.clone();
                 let weak_teardown = Arc::downgrade(&teardown);
+                let on_error_keepalive = options.on_error.clone();
                 let max_bytes_ka = options.max_event_payload_bytes;
                 let keepalive_interval = options.keepalive_interval;
                 guard.push_task(tokio::spawn(async move {
@@ -2562,12 +2815,32 @@ impl AuthSocketClient {
                         .await
                         {
                             Ok(signed) => {
-                                if emit_auth_message(&keepalive_client, &signed).await.is_err() {
+                                if let Err(err) =
+                                    emit_auth_message(&keepalive_client, &signed).await
+                                {
+                                    report_client_error(
+                                        &on_error_keepalive,
+                                        err,
+                                        ClientErrorContext {
+                                            phase: ClientErrorPhase::Send,
+                                            event_name: Some("authenticated".into()),
+                                        },
+                                    );
                                     td.terminate(true);
                                     break;
                                 }
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                // Report keepalive signing/rotation failure before
+                                // terminating so consumers observe diagnostics (P2-6).
+                                report_client_error(
+                                    &on_error_keepalive,
+                                    err.into_message(),
+                                    ClientErrorContext {
+                                        phase: ClientErrorPhase::Send,
+                                        event_name: Some("authenticated".into()),
+                                    },
+                                );
                                 td.terminate(true);
                                 break;
                             }
@@ -2682,6 +2955,7 @@ impl AuthSocketClient {
             connected.store(true, Ordering::SeqCst);
         }
 
+        initial_handshake_complete.store(true, Ordering::Release);
         guard.disarm();
 
         Ok(Self {
@@ -2692,6 +2966,7 @@ impl AuthSocketClient {
             fallback,
             disconnect_state,
             joined_rooms,
+            pending_joins,
             connected,
             dead,
             last_inbound_ms,
@@ -2817,19 +3092,23 @@ impl AuthSocketClient {
 
     /// Register a listener invoked once when the socket disconnects or dies
     /// (TS/Go `onDisconnect` parity). If already dead or disconnect has already
-    /// fired, fires immediately without TOCTOU loss (P2-7).
+    /// fired, drains any previously registered listeners alongside `handler`
+    /// atomically under the same mutex so concurrent teardown cannot drop
+    /// earlier handlers (P0-1 / P2-7).
     pub async fn on_disconnect(&self, handler: DisconnectHandler) {
         let immediate = {
             let mut state = self.disconnect_state.lock();
             if state.fired || self.dead.load(Ordering::SeqCst) {
                 state.fired = true;
-                Some(handler)
+                let mut pending = std::mem::take(&mut state.handlers);
+                pending.push(handler);
+                pending
             } else {
                 state.handlers.push(handler);
-                None
+                Vec::new()
             }
         };
-        if let Some(cb) = immediate {
+        for cb in immediate {
             invoke_disconnect_callback(&cb, &self.on_error);
         }
     }
@@ -2849,22 +3128,33 @@ impl AuthSocketClient {
             .teardown
             .current_signer()
             .ok_or_else(|| ClientError::WebSocket("socket is disconnected".into()))?;
-        let signed = sign_event_with_retry(&signer, || {
+        let signed = match sign_event_with_retry(&signer, || {
             encode_event_checked(event_name, data, self.max_event_payload_bytes)
                 .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| {
-            report_client_error(
-                &self.on_error,
-                e.clone(),
-                ClientErrorContext {
-                    phase: ClientErrorPhase::Send,
-                    event_name: Some(event_name.to_string()),
-                },
-            );
-            ClientError::WebSocket(e)
-        })?;
+        {
+            Ok(signed) => signed,
+            Err(err) => {
+                let terminal = err.is_terminal();
+                let msg = err.into_message();
+                report_client_error(
+                    &self.on_error,
+                    msg.clone(),
+                    ClientErrorContext {
+                        phase: ClientErrorPhase::Send,
+                        event_name: Some(event_name.to_string()),
+                    },
+                );
+                if terminal {
+                    // Fail closed on server identity mismatch or unrecoverable
+                    // rotation failure so `is_connected()` never remains true
+                    // on a compromised/wedged session (P1-5).
+                    self.teardown.terminate(true);
+                }
+                return Err(ClientError::WebSocket(msg));
+            }
+        };
         if let Err(e) = emit_auth_message(&self.client, &signed).await {
             report_client_error(
                 &self.on_error,
@@ -2889,8 +3179,23 @@ impl AuthSocketClient {
                 return Ok(());
             }
         }
-        self.emit("joinRoom", &json!(room_id)).await?;
-        self.joined_rooms.lock().insert(room_id.to_string());
+        {
+            let mut pending = self.pending_joins.lock();
+            if pending.len() >= MAX_PENDING_ROOM_JOINS {
+                pending.pop_front();
+            }
+            pending.push_back(room_id.to_string());
+        }
+        if let Err(err) = self.emit("joinRoom", &json!(room_id)).await {
+            let mut pending = self.pending_joins.lock();
+            if let Some(pos) = pending.iter().rposition(|r| r == room_id) {
+                pending.remove(pos);
+            }
+            return Err(err);
+        }
+        if !self.dead.load(Ordering::SeqCst) {
+            self.joined_rooms.lock().insert(room_id.to_string());
+        }
         Ok(())
     }
 
@@ -2902,6 +3207,10 @@ impl AuthSocketClient {
             if rooms.remove(room_id) {
                 maybe_shrink_set(&mut rooms);
             }
+        }
+        {
+            let mut pending = self.pending_joins.lock();
+            pending.retain(|r| r != room_id);
         }
         self.emit("leaveRoom", &json!(room_id)).await
     }
@@ -3317,9 +3626,11 @@ mod tests {
                 rotate_timeout: Duration::from_secs(5),
                 last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
                 rotation_count: Arc::clone(&rotation_count),
+                dead: Arc::new(AtomicBool::new(false)),
                 on_rotated: Arc::new(move |nonce: &str| {
                     rotated_nonces_cb.lock().push(nonce.to_string());
                 }),
+                on_terminal_failure: Arc::new(|| {}),
             },
         );
 
@@ -3411,7 +3722,9 @@ mod tests {
                 rotate_timeout: Duration::from_secs(5),
                 last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
                 rotation_count: Arc::clone(&rotation_count),
+                dead: Arc::new(AtomicBool::new(false)),
                 on_rotated: Arc::new(|_| {}),
+                on_terminal_failure: Arc::new(|| {}),
             },
         );
 
@@ -3452,6 +3765,192 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("server verification failed for {seq}: {e}"));
         }
+
+        for pump in pumps {
+            pump.abort();
+        }
+    }
+
+    #[test]
+    fn on_disconnect_race_with_dead_latch_invokes_both_existing_and_new_handlers() {
+        // Reproduces the exact P0-1 interleaving:
+        // 1. h1 is registered while alive.
+        // 2. terminate() sets dead = true before calling fire_disconnect_once.
+        // 3. Concurrently, on_disconnect(h2) observes dead == true and flips
+        //    state.fired = true.
+        // Both h1 and h2 must fire exactly once (never dropping h1).
+        let disconnect_state: SharedDisconnectState =
+            Arc::new(SyncMutex::new(DisconnectState::default()));
+        let dead = Arc::new(AtomicBool::new(false));
+        let on_error: Option<ClientErrorHandler> = None;
+
+        let h1_count = Arc::new(AtomicU64::new(0));
+        let h2_count = Arc::new(AtomicU64::new(0));
+        let h1_cb = Arc::clone(&h1_count);
+        let h2_cb = Arc::clone(&h2_count);
+
+        disconnect_state.lock().handlers.push(Arc::new(move || {
+            h1_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Simulate terminate() setting dead=true before reaching fire_disconnect_once.
+        dead.store(true, Ordering::SeqCst);
+
+        // Execute the exact on_disconnect(h2) critical section.
+        let h2: DisconnectHandler = Arc::new(move || {
+            h2_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        let immediate = {
+            let mut state = disconnect_state.lock();
+            if state.fired || dead.load(Ordering::SeqCst) {
+                state.fired = true;
+                let mut pending = std::mem::take(&mut state.handlers);
+                pending.push(h2);
+                pending
+            } else {
+                state.handlers.push(h2);
+                Vec::new()
+            }
+        };
+        for cb in immediate {
+            invoke_disconnect_callback(&cb, &on_error);
+        }
+
+        // Now terminate() reaches fire_disconnect_once.
+        fire_disconnect_once(&disconnect_state, &on_error);
+
+        assert_eq!(
+            h1_count.load(Ordering::SeqCst),
+            1,
+            "pre-existing disconnect handler must fire exactly once"
+        );
+        assert_eq!(
+            h2_count.load(Ordering::SeqCst),
+            1,
+            "newly registered disconnect handler must fire exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn signer_rotation_timeout_trips_terminal_failure_and_avoids_amplification() {
+        let (client_peer, _server_peer, initial_nonce, server_key, pumps) =
+            setup_in_memory_peer_pair(250).await;
+        // Kill the in-memory transport pumps so rotation handshakes hang until timeout.
+        for pump in pumps {
+            pump.abort();
+        }
+        let rotation_count = Arc::new(AtomicU64::new(0));
+        let terminal_calls = Arc::new(AtomicU64::new(0));
+        let terminal_calls_cb = Arc::clone(&terminal_calls);
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_cb = Arc::clone(&dead);
+
+        let rotate_timeout = Duration::from_millis(120);
+        let signer = build_session_signer(
+            Arc::clone(&client_peer),
+            SessionSignerConfig {
+                initial_session_nonce: initial_nonce,
+                expected_server_key: server_key,
+                // Force immediate proactive rotation on the first send.
+                rotation_threshold: 1,
+                rotation_interval: Duration::from_nanos(1),
+                rotate_timeout,
+                last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
+                rotation_count,
+                dead: Arc::clone(&dead),
+                on_rotated: Arc::new(|_| {}),
+                on_terminal_failure: Arc::new(move || {
+                    dead_cb.store(true, Ordering::SeqCst);
+                    terminal_calls_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            },
+        );
+
+        let started = tokio::time::Instant::now();
+        // Launch 6 concurrent sends that all want to rotate against the dead peer.
+        let results = futures_util::future::join_all((0..6u64).map(|seq| {
+            let signer = Arc::clone(&signer);
+            async move {
+                sign_event_with_retry(&signer, || {
+                    encode_event_checked(
+                        "ping",
+                        &json!({ "seq": seq }),
+                        DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+            }
+        }))
+        .await;
+        let elapsed = started.elapsed();
+
+        // All 6 must fail with Terminal, invoking on_terminal_failure once,
+        // and total time must be ~1x rotate_timeout (well below 6x = 720ms).
+        assert!(
+            elapsed < rotate_timeout * 3,
+            "queued rotate_lock waiters must fail fast instead of amplifying N * rotate_timeout (elapsed={elapsed:?})"
+        );
+        assert_eq!(
+            terminal_calls.load(Ordering::SeqCst),
+            1,
+            "only the first timed-out rotation should attempt and trip terminal failure"
+        );
+        for (i, res) in results.into_iter().enumerate() {
+            let err = res.expect_err(&format!("send {i} must fail"));
+            assert!(
+                err.is_terminal(),
+                "send {i} must return terminal failure, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signer_identity_mismatch_during_rotation_trips_terminal_failure() {
+        let (client_peer, _server_peer, initial_nonce, _real_server_key, pumps) =
+            setup_in_memory_peer_pair(250).await;
+        let terminal_calls = Arc::new(AtomicU64::new(0));
+        let terminal_calls_cb = Arc::clone(&terminal_calls);
+
+        // Pin a DIFFERENT expected server key so rotation observes a mismatch.
+        let wrong_expected_key = "02".to_string() + &"ab".repeat(32);
+        let signer = build_session_signer(
+            Arc::clone(&client_peer),
+            SessionSignerConfig {
+                initial_session_nonce: initial_nonce,
+                expected_server_key: wrong_expected_key,
+                rotation_threshold: 1,
+                rotation_interval: Duration::from_nanos(1),
+                rotate_timeout: Duration::from_secs(5),
+                last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
+                rotation_count: Arc::new(AtomicU64::new(0)),
+                dead: Arc::new(AtomicBool::new(false)),
+                on_rotated: Arc::new(|_| {}),
+                on_terminal_failure: Arc::new(move || {
+                    terminal_calls_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            },
+        );
+
+        let err = sign_event_with_retry(&signer, || {
+            encode_event_checked("ping", &json!({}), DEFAULT_MAX_EVENT_PAYLOAD_BYTES)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .expect_err("identity mismatch during rotation must fail");
+        assert!(
+            err.is_terminal(),
+            "identity mismatch during rotation must be terminal"
+        );
+        assert!(
+            err.into_message().contains("server identity key changed"),
+            "error must report identity mismatch"
+        );
+        assert_eq!(
+            terminal_calls.load(Ordering::SeqCst),
+            1,
+            "identity mismatch during rotation must trigger terminal teardown"
+        );
 
         for pump in pumps {
             pump.abort();

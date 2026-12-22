@@ -174,8 +174,10 @@ pub use server::{
     ConnectionLimits, ConnectionPumpError, IdentityAuthorizer, OnCertificatesRequested,
     ServerErrorContext, ServerErrorHandler, ServerErrorPhase, SharedAuthSocketServer,
     VerifiedEventBatch, VerifiedEventSink, VerifiedEventSinkFuture,
-    CERTIFICATE_AUTHORIZATION_TIMEOUT, DEFAULT_MAX_HANDSHAKES_PER_CONNECTION, MAX_DEFERRED_EVENTS,
-    MAX_DEFERRED_EVENT_BYTES,
+    CERTIFICATE_AUTHORIZATION_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_MAX_HANDSHAKES_PER_CONNECTION, DEFAULT_MAX_ROOMS_PER_CONNECTION,
+    DEFAULT_MIN_ROTATION_INTERVAL, MAX_DEFERRED_EVENTS, MAX_DEFERRED_EVENT_BYTES,
+    MAX_ROOM_ID_BYTES,
 };
 #[cfg(feature = "server")]
 pub use server_io::{
