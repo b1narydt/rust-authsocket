@@ -55,7 +55,7 @@ pub(crate) type PeerErrorCallback = Arc<dyn Fn(Option<MessageType>, String) + Se
 /// keepalives, while leaving ample headroom for BRC-103 session rotation.
 /// Override via [`crate::server::AuthSocketServer::set_seen_nonce_cap`].
 #[cfg(feature = "server")]
-pub const DEFAULT_SERVER_SEEN_NONCE_CAP: usize = 4_096;
+pub const DEFAULT_SERVER_SEEN_NONCE_CAP: usize = 8_192;
 
 /// The default session lifetime for a server `PeerHandle` that is owned by one
 /// Socket.IO connection.
@@ -597,5 +597,10 @@ mod tests {
             sessions.mark_message_seen("connection-session", "n-3", 12),
             MarkSeen::Replay
         );
+    }
+
+    #[test]
+    fn default_server_seen_nonce_cap_is_8192() {
+        assert_eq!(DEFAULT_SERVER_SEEN_NONCE_CAP, 8_192);
     }
 }

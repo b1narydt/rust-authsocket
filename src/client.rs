@@ -90,14 +90,14 @@ const LEGACY_AUTHENTICATION_SUCCESS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const AUTHENTICATION_SUCCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default per-session seen-nonce cap for client `SessionManager` instances
-/// (M-2). Bounds replay-cache memory per socket to 4,096 nonces instead of
+/// (M-2). Bounds replay-cache memory per socket to 8,192 nonces instead of
 /// `bsv-sdk`'s 10,000 default.
-pub const DEFAULT_CLIENT_SEEN_NONCE_CAP: usize = 4_096;
+pub const DEFAULT_CLIENT_SEEN_NONCE_CAP: usize = 8_192;
 
 /// Default number of outbound general messages sent on one BRC-103 session
 /// before proactively rotating to a fresh handshake session nonce (M-2).
 /// Comfortably below [`DEFAULT_CLIENT_SEEN_NONCE_CAP`] and the server default.
-pub const DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD: usize = 2_048;
+pub const DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD: usize = 6_144;
 
 /// Default maximum wall-clock age of one BRC-103 session before proactively
 /// rotating on the next outbound send (M-2).
@@ -614,19 +614,234 @@ type HandlerMap = Arc<SyncMutex<HashMap<String, Vec<RegisteredHandler>>>>;
 type SharedDisconnectState = Arc<SyncMutex<DisconnectState>>;
 type AuthSuccessSender = Arc<SyncMutex<Option<oneshot::Sender<Result<(), String>>>>>;
 
+/// Outcome error from the type-erased BRC-103 session signer.
+enum SignError {
+    /// The cached session was missing or evicted when `create_general_message`
+    /// ran, and reactive rotation has already installed a fresh session nonce.
+    /// Callers re-encode the payload once and retry signing without further
+    /// reactive rotation.
+    RotatedRetry,
+    /// Unrecoverable signing or rotation error.
+    Fatal(String),
+}
+
+impl SignError {
+    fn into_message(self) -> String {
+        match self {
+            Self::RotatedRetry => "session rotation retry exhausted".to_string(),
+            Self::Fatal(msg) => msg,
+        }
+    }
+}
+
 /// Type-erased BRC-103 signer pinned to the current handshake session nonce
-/// (with proactive + reactive session rotation, M-2).
+/// (with proactive + lazy reactive session rotation, M-2).
+///
+/// The `bool` flag controls whether a session-missing signing failure may
+/// trigger one reactive BRC-103 rotation (`true` on the initial attempt,
+/// `false` on the post-rotation retry).
 type Signer = Arc<
-    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<AuthMessage, String>> + Send>>
+    dyn Fn(Vec<u8>, bool) -> Pin<Box<dyn Future<Output = Result<AuthMessage, SignError>> + Send>>
         + Send
         + Sync,
 >;
 
 /// Per-connection session rotation bookkeeping owned by the signer closure.
 struct SessionRotationState {
-    session_nonce: String,
+    session_nonce: Arc<str>,
     messages_since_rotation: usize,
     last_rotated_at: tokio::time::Instant,
+}
+
+struct SessionSignerConfig {
+    initial_session_nonce: String,
+    expected_server_key: String,
+    rotation_threshold: usize,
+    rotation_interval: Duration,
+    rotate_timeout: Duration,
+    last_inbound_ms: Arc<AtomicU64>,
+    rotation_count: Arc<AtomicU64>,
+    on_rotated: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+async fn rotate_peer_session<W>(
+    peer: &Peer<W>,
+    expected_server_key: &str,
+    rotate_timeout: Duration,
+    last_inbound: &AtomicU64,
+    rotation_state: &SyncMutex<SessionRotationState>,
+    rotation_count: &AtomicU64,
+    on_rotated: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Arc<str>, String>
+where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    let new_session = tokio::time::timeout(rotate_timeout, peer.get_authenticated_session(""))
+        .await
+        .map_err(|_| {
+            format!(
+                "BRC-103 session rotation timed out after {}s",
+                rotate_timeout.as_secs_f64()
+            )
+        })?
+        .map_err(|e| format!("BRC-103 session rotation failed: {e}"))?;
+    if new_session.peer_identity_key != expected_server_key {
+        return Err(format!(
+            "server identity key changed during session rotation: expected {expected_server_key}, got {}",
+            new_session.peer_identity_key
+        ));
+    }
+    last_inbound.store(now_ms(), Ordering::SeqCst);
+    on_rotated(&new_session.session_nonce);
+    let new_nonce: Arc<str> = Arc::from(new_session.session_nonce);
+    {
+        let mut st = rotation_state.lock();
+        st.session_nonce = Arc::clone(&new_nonce);
+        st.messages_since_rotation = 0;
+        st.last_rotated_at = tokio::time::Instant::now();
+    }
+    rotation_count.fetch_add(1, Ordering::Relaxed);
+    Ok(new_nonce)
+}
+
+fn build_session_signer<W>(peer: Arc<Peer<W>>, config: SessionSignerConfig) -> Signer
+where
+    W: WalletInterface + Send + Sync + 'static,
+{
+    let expected_server_key: Arc<str> = Arc::from(config.expected_server_key);
+    let rotation_state = Arc::new(SyncMutex::new(SessionRotationState {
+        session_nonce: Arc::from(config.initial_session_nonce),
+        messages_since_rotation: 0,
+        last_rotated_at: tokio::time::Instant::now(),
+    }));
+    let rotate_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let rotation_threshold = config.rotation_threshold;
+    let rotation_interval = config.rotation_interval;
+    let rotate_timeout = config.rotate_timeout;
+    let last_inbound_for_signer = config.last_inbound_ms;
+    let rotation_count_for_signer = config.rotation_count;
+    let on_rotated = config.on_rotated;
+
+    Arc::new(move |payload: Vec<u8>, allow_reactive_rotation: bool| {
+        let peer = peer.clone();
+        let expected_server_key = Arc::clone(&expected_server_key);
+        let rotation_state = Arc::clone(&rotation_state);
+        let rotate_lock = Arc::clone(&rotate_lock);
+        let last_inbound = Arc::clone(&last_inbound_for_signer);
+        let rotation_count = Arc::clone(&rotation_count_for_signer);
+        let on_rotated = Arc::clone(&on_rotated);
+
+        Box::pin(async move {
+            // Hot path: read the pinned `Arc<str>` session nonce and evaluate
+            // ONLY the cheap in-memory proactive rotation thresholds. Avoid
+            // calling `peer.session_peer_identity_for(&nonce).await` before
+            // signing so outbound sends never acquire `Peer::session_manager`'s
+            // async `RwLock` twice or clone the 66-byte identity string.
+            let (mut nonce, needs_proactive) = {
+                let st = rotation_state.lock();
+                let proactive = allow_reactive_rotation && {
+                    let msg_due =
+                        rotation_threshold > 0 && st.messages_since_rotation >= rotation_threshold;
+                    let time_due = !rotation_interval.is_zero()
+                        && st.last_rotated_at.elapsed() >= rotation_interval;
+                    msg_due || time_due
+                };
+                (Arc::clone(&st.session_nonce), proactive)
+            };
+
+            if needs_proactive {
+                let _rot_guard = rotate_lock.lock().await;
+                let (latest_nonce, still_proactive) = {
+                    let st = rotation_state.lock();
+                    let msg_due =
+                        rotation_threshold > 0 && st.messages_since_rotation >= rotation_threshold;
+                    let time_due = !rotation_interval.is_zero()
+                        && st.last_rotated_at.elapsed() >= rotation_interval;
+                    (Arc::clone(&st.session_nonce), msg_due || time_due)
+                };
+                if still_proactive {
+                    nonce = rotate_peer_session(
+                        &peer,
+                        &expected_server_key,
+                        rotate_timeout,
+                        &last_inbound,
+                        &rotation_state,
+                        &rotation_count,
+                        on_rotated.as_ref(),
+                    )
+                    .await
+                    .map_err(SignError::Fatal)?;
+                } else {
+                    nonce = latest_nonce;
+                }
+            }
+
+            match peer.create_general_message(&nonce, payload).await {
+                Ok(signed) => {
+                    let mut st = rotation_state.lock();
+                    if Arc::ptr_eq(&st.session_nonce, &nonce) {
+                        st.messages_since_rotation = st.messages_since_rotation.saturating_add(1);
+                    }
+                    Ok(signed)
+                }
+                Err(err) => {
+                    // Slow reactive path: only inspect session liveness / rotate
+                    // when signing actually failed because the session vanished
+                    // (e.g. idle TTL expiry or out-of-band eviction).
+                    let session_missing = allow_reactive_rotation
+                        && (matches!(
+                            err,
+                            AuthError::SessionNotFound(_) | AuthError::NotAuthenticated(_)
+                        ) || peer.session_peer_identity_for(&nonce).await.is_none());
+                    if !session_missing {
+                        return Err(SignError::Fatal(err.to_string()));
+                    }
+
+                    let _rot_guard = rotate_lock.lock().await;
+                    let latest_nonce = Arc::clone(&rotation_state.lock().session_nonce);
+                    let still_missing = Arc::ptr_eq(&latest_nonce, &nonce)
+                        || peer
+                            .session_peer_identity_for(&latest_nonce)
+                            .await
+                            .is_none();
+                    if still_missing {
+                        rotate_peer_session(
+                            &peer,
+                            &expected_server_key,
+                            rotate_timeout,
+                            &last_inbound,
+                            &rotation_state,
+                            &rotation_count,
+                            on_rotated.as_ref(),
+                        )
+                        .await
+                        .map_err(SignError::Fatal)?;
+                    }
+                    Err(SignError::RotatedRetry)
+                }
+            }
+        }) as Pin<Box<dyn Future<Output = Result<AuthMessage, SignError>> + Send>>
+    })
+}
+
+async fn sign_event_with_retry<F>(
+    signer: &Signer,
+    mut build_payload: F,
+) -> Result<AuthMessage, String>
+where
+    F: FnMut() -> Result<Vec<u8>, String>,
+{
+    let payload = build_payload()?;
+    match (signer)(payload, true).await {
+        Ok(signed) => Ok(signed),
+        Err(SignError::RotatedRetry) => {
+            let retry_payload = build_payload()?;
+            (signer)(retry_payload, false)
+                .await
+                .map_err(SignError::into_message)
+        }
+        Err(SignError::Fatal(msg)) => Err(msg),
+    }
 }
 
 fn report_client_error(
@@ -2063,106 +2278,24 @@ impl AuthSocketClient {
         }
 
         // Type-erased signer pinned to the current handshake `session_nonce`
-        // with proactive + reactive BRC-103 session rotation (M-2).
+        // with proactive + lazy reactive BRC-103 session rotation (M-2).
         let signer: Signer = {
-            let peer_for_signer = peer.clone();
             let transport_for_signer = transport.clone();
-            let expected_server_key = server_identity_key.clone();
-            let rotation_state = Arc::new(SyncMutex::new(SessionRotationState {
-                session_nonce: session_nonce.clone(),
-                messages_since_rotation: 0,
-                last_rotated_at: tokio::time::Instant::now(),
-            }));
-            let rotate_lock = Arc::new(tokio::sync::Mutex::new(()));
-            let rotation_threshold = options.session_rotation_message_threshold;
-            let rotation_interval = options.session_rotation_interval;
-            let rotate_timeout = options.authentication_success_timeout;
-            let last_inbound_for_signer = last_inbound_ms.clone();
-            let rotation_count_for_signer = session_rotation_count.clone();
-            Arc::new(move |payload: Vec<u8>| {
-                let peer = peer_for_signer.clone();
-                let transport = transport_for_signer.clone();
-                let expected_server_key = expected_server_key.clone();
-                let rotation_state = rotation_state.clone();
-                let rotate_lock = rotate_lock.clone();
-                let last_inbound = last_inbound_for_signer.clone();
-                let rotation_count = rotation_count_for_signer.clone();
-                Box::pin(async move {
-                    let (mut nonce, needs_proactive) = {
-                        let st = rotation_state.lock();
-                        let msg_due = rotation_threshold > 0
-                            && st.messages_since_rotation >= rotation_threshold;
-                        let time_due = !rotation_interval.is_zero()
-                            && st.last_rotated_at.elapsed() >= rotation_interval;
-                        (st.session_nonce.clone(), msg_due || time_due)
-                    };
-                    let needs_reactive =
-                        !needs_proactive && peer.session_peer_identity_for(&nonce).await.is_none();
-
-                    if needs_proactive || needs_reactive {
-                        let _rot_guard = rotate_lock.lock().await;
-                        let (latest_nonce, still_proactive) = {
-                            let st = rotation_state.lock();
-                            let msg_due = rotation_threshold > 0
-                                && st.messages_since_rotation >= rotation_threshold;
-                            let time_due = !rotation_interval.is_zero()
-                                && st.last_rotated_at.elapsed() >= rotation_interval;
-                            (st.session_nonce.clone(), msg_due || time_due)
-                        };
-                        let still_reactive = !still_proactive
-                            && peer
-                                .session_peer_identity_for(&latest_nonce)
-                                .await
-                                .is_none();
-                        if still_proactive || still_reactive {
-                            let new_session = tokio::time::timeout(
-                                rotate_timeout,
-                                peer.get_authenticated_session(""),
-                            )
-                            .await
-                            .map_err(|_| {
-                                format!(
-                                    "BRC-103 session rotation timed out after {}s",
-                                    rotate_timeout.as_secs_f64()
-                                )
-                            })?
-                            .map_err(|e| format!("BRC-103 session rotation failed: {e}"))?;
-                            if new_session.peer_identity_key != expected_server_key {
-                                return Err(format!(
-                                    "server identity key changed during session rotation: expected {expected_server_key}, got {}",
-                                    new_session.peer_identity_key
-                                ));
-                            }
-                            last_inbound.store(now_ms(), Ordering::SeqCst);
-                            transport.notify_handshake_completed(&new_session.session_nonce);
-                            {
-                                let mut st = rotation_state.lock();
-                                st.session_nonce = new_session.session_nonce.clone();
-                                st.messages_since_rotation = 0;
-                                st.last_rotated_at = tokio::time::Instant::now();
-                            }
-                            rotation_count.fetch_add(1, Ordering::Relaxed);
-                            nonce = new_session.session_nonce;
-                        } else {
-                            nonce = latest_nonce;
-                        }
-                    }
-
-                    let signed = peer
-                        .create_general_message(&nonce, payload)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    {
-                        let mut st = rotation_state.lock();
-                        if st.session_nonce == nonce {
-                            st.messages_since_rotation =
-                                st.messages_since_rotation.saturating_add(1);
-                        }
-                    }
-                    Ok(signed)
-                })
-                    as Pin<Box<dyn Future<Output = Result<AuthMessage, String>> + Send>>
-            })
+            build_session_signer(
+                peer.clone(),
+                SessionSignerConfig {
+                    initial_session_nonce: session_nonce.clone(),
+                    expected_server_key: server_identity_key.clone(),
+                    rotation_threshold: options.session_rotation_message_threshold,
+                    rotation_interval: options.session_rotation_interval,
+                    rotate_timeout: options.authentication_success_timeout,
+                    last_inbound_ms: last_inbound_ms.clone(),
+                    rotation_count: session_rotation_count.clone(),
+                    on_rotated: Arc::new(move |new_nonce: &str| {
+                        transport_for_signer.notify_handshake_completed(new_nonce);
+                    }),
+                },
+            )
         };
         // Store the signer on `teardown` so watchdog/close/disconnect/drop all
         // release `Arc<Peer<W>>` immediately without waiting for `AuthSocketClient`
@@ -2365,20 +2498,13 @@ impl AuthSocketClient {
         // contract. Generic TS/Go servers do not answer `authenticated` probes.
         if options.require_authentication_success {
             // Send the initial signed `authenticated` event on the pinned session.
-            let auth_payload = encode_event_checked(
-                "authenticated",
-                &json!({ "identityKey": identity_key }),
-                options.max_event_payload_bytes,
-            )
-            .map_err(|e| ClientError::Handshake(e.to_string()));
-            let auth_payload = match auth_payload {
-                Ok(payload) => payload,
-                Err(err) => {
-                    guard.abort_now().await;
-                    return Err(err);
-                }
-            };
-            let auth_msg = match (signer)(auth_payload).await {
+            let auth_data = json!({ "identityKey": identity_key });
+            let auth_msg = match sign_event_with_retry(&signer, || {
+                encode_event_checked("authenticated", &auth_data, options.max_event_payload_bytes)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
                 Ok(signed) => signed,
                 Err(e) => {
                     guard.abort_now().await;
@@ -2427,15 +2553,14 @@ impl AuthSocketClient {
                             let guard = rooms_for_keepalive.lock();
                             guard.iter().cloned().collect()
                         };
-                        let Ok(ping) = encode_event_checked(
-                            "authenticated",
-                            &json!({ "identityKey": identity_for_keepalive, "rooms": rooms }),
-                            max_bytes_ka,
-                        ) else {
-                            td.terminate(true);
-                            break;
-                        };
-                        match keepalive_signer(ping).await {
+                        let ping_data =
+                            json!({ "identityKey": identity_for_keepalive, "rooms": rooms });
+                        match sign_event_with_retry(&keepalive_signer, || {
+                            encode_event_checked("authenticated", &ping_data, max_bytes_ka)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        {
                             Ok(signed) => {
                                 if emit_auth_message(&keepalive_client, &signed).await.is_err() {
                                     td.terminate(true);
@@ -2724,19 +2849,12 @@ impl AuthSocketClient {
             .teardown
             .current_signer()
             .ok_or_else(|| ClientError::WebSocket("socket is disconnected".into()))?;
-        let payload = encode_event_checked(event_name, data, self.max_event_payload_bytes)
-            .map_err(|e| {
-                report_client_error(
-                    &self.on_error,
-                    e.to_string(),
-                    ClientErrorContext {
-                        phase: ClientErrorPhase::Send,
-                        event_name: Some(event_name.to_string()),
-                    },
-                );
-                ClientError::WebSocket(e.to_string())
-            })?;
-        let signed = (signer)(payload).await.map_err(|e| {
+        let signed = sign_event_with_retry(&signer, || {
+            encode_event_checked(event_name, data, self.max_event_payload_bytes)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| {
             report_client_error(
                 &self.on_error,
                 e.clone(),
@@ -3099,5 +3217,244 @@ mod tests {
             0,
             "bridge task and captured state must drop immediately on HandshakeGate::close()"
         );
+    }
+
+    #[test]
+    fn default_client_seen_nonce_cap_and_rotation_threshold_match_perf_targets() {
+        assert_eq!(DEFAULT_CLIENT_SEEN_NONCE_CAP, 8_192);
+        assert_eq!(DEFAULT_SESSION_ROTATION_MESSAGE_THRESHOLD, 6_144);
+        let opts = AuthSocketClientOptions::default();
+        assert_eq!(opts.seen_nonce_cap(), 8_192);
+        assert_eq!(opts.session_rotation_message_threshold(), 6_144);
+    }
+
+    async fn setup_in_memory_peer_pair(
+        client_idle_ttl_ms: u64,
+    ) -> (
+        Arc<Peer<bsv::wallet::proto_wallet::ProtoWallet>>,
+        Arc<Peer<bsv::wallet::proto_wallet::ProtoWallet>>,
+        String,
+        String,
+        Vec<JoinHandle<()>>,
+    ) {
+        use crate::transport::ChannelTransport;
+        use bsv::primitives::private_key::PrivateKey;
+        use bsv::wallet::proto_wallet::ProtoWallet;
+
+        let client_wallet = ProtoWallet::new(
+            PrivateKey::from_hex(
+                "0000000000000000000000000000000000000000000000000000000000000001",
+            )
+            .expect("client key"),
+        );
+        let server_wallet = ProtoWallet::new(
+            PrivateKey::from_hex(
+                "0000000000000000000000000000000000000000000000000000000000000002",
+            )
+            .expect("server key"),
+        );
+
+        let (client_transport, client_in_tx, mut client_out_rx) = ChannelTransport::new();
+        let (server_transport, server_in_tx, mut server_out_rx) = ChannelTransport::new();
+
+        let client_peer = Arc::new(Peer::with_session_manager(
+            client_wallet,
+            Arc::new(client_transport),
+            SessionManager::with_config(client_idle_ttl_ms, 64),
+        ));
+        let server_peer = Arc::new(Peer::with_session_manager(
+            server_wallet,
+            Arc::new(server_transport),
+            SessionManager::with_config(u64::MAX, 64),
+        ));
+
+        let c_to_s = tokio::spawn(async move {
+            while let Some(msg) = client_out_rx.recv().await {
+                if server_in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let s_to_c = tokio::spawn(async move {
+            while let Some(msg) = server_out_rx.recv().await {
+                if client_in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let session = client_peer
+            .get_authenticated_session("")
+            .await
+            .expect("initial handshake");
+        (
+            client_peer,
+            server_peer,
+            session.session_nonce,
+            session.peer_identity_key,
+            vec![c_to_s, s_to_c],
+        )
+    }
+
+    #[tokio::test]
+    async fn signer_recovers_reactively_when_session_is_evicted_out_of_band() {
+        let (client_peer, server_peer, initial_nonce, server_key, pumps) =
+            setup_in_memory_peer_pair(250).await;
+        let rotation_count = Arc::new(AtomicU64::new(0));
+        let rotated_nonces = Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let rotated_nonces_cb = Arc::clone(&rotated_nonces);
+
+        // Disable proactive rotation completely so recovery can ONLY come from
+        // the lazy reactive path after `create_general_message` fails with
+        // `SessionNotFound`.
+        let signer = build_session_signer(
+            Arc::clone(&client_peer),
+            SessionSignerConfig {
+                initial_session_nonce: initial_nonce.clone(),
+                expected_server_key: server_key,
+                rotation_threshold: 0,
+                rotation_interval: Duration::ZERO,
+                rotate_timeout: Duration::from_secs(5),
+                last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
+                rotation_count: Arc::clone(&rotation_count),
+                on_rotated: Arc::new(move |nonce: &str| {
+                    rotated_nonces_cb.lock().push(nonce.to_string());
+                }),
+            },
+        );
+
+        // Hot-path send succeeds with zero rotations.
+        let first_signed = sign_event_with_retry(&signer, || {
+            encode_event_checked(
+                "ping",
+                &json!({ "seq": 0 }),
+                DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .expect("initial hot-path sign succeeds");
+        server_peer
+            .verify_general_message(first_signed)
+            .await
+            .expect("server verifies initial message");
+        assert_eq!(rotation_count.load(Ordering::Relaxed), 0);
+
+        // Let the 250ms idle TTL expire the session out-of-band.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            client_peer
+                .session_peer_identity_for(&initial_nonce)
+                .await
+                .is_none(),
+            "precondition: initial session must be expired/evicted"
+        );
+
+        // Next send must transparently recover via reactive rotation and
+        // succeed on the first try.
+        let recovered_signed = sign_event_with_retry(&signer, || {
+            encode_event_checked(
+                "ping",
+                &json!({ "seq": 1 }),
+                DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .expect("reactive rotation sign must succeed on first try");
+        server_peer
+            .verify_general_message(recovered_signed)
+            .await
+            .expect("server verifies message signed on rotated session");
+        assert_eq!(rotation_count.load(Ordering::Relaxed), 1);
+        {
+            let nonces = rotated_nonces.lock();
+            assert_eq!(nonces.len(), 1);
+            assert_ne!(nonces[0], initial_nonce);
+        }
+
+        // Immediate follow-up send uses the rotated session with no extra rotation.
+        let followup_signed = sign_event_with_retry(&signer, || {
+            encode_event_checked(
+                "ping",
+                &json!({ "seq": 2 }),
+                DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .expect("follow-up hot-path sign succeeds");
+        server_peer
+            .verify_general_message(followup_signed)
+            .await
+            .expect("server verifies follow-up message");
+        assert_eq!(rotation_count.load(Ordering::Relaxed), 1);
+
+        for pump in pumps {
+            pump.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn signer_coalesces_concurrent_reactive_rotations_on_evicted_session() {
+        let (client_peer, server_peer, initial_nonce, server_key, pumps) =
+            setup_in_memory_peer_pair(250).await;
+        let rotation_count = Arc::new(AtomicU64::new(0));
+
+        let signer = build_session_signer(
+            Arc::clone(&client_peer),
+            SessionSignerConfig {
+                initial_session_nonce: initial_nonce.clone(),
+                expected_server_key: server_key,
+                rotation_threshold: 0,
+                rotation_interval: Duration::ZERO,
+                rotate_timeout: Duration::from_secs(5),
+                last_inbound_ms: Arc::new(AtomicU64::new(now_ms())),
+                rotation_count: Arc::clone(&rotation_count),
+                on_rotated: Arc::new(|_| {}),
+            },
+        );
+
+        // Expire the initial session out-of-band.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(client_peer
+            .session_peer_identity_for(&initial_nonce)
+            .await
+            .is_none());
+
+        // Fan out 8 concurrent sends against the expired session; all 8 must
+        // succeed on the first try while coalescing into a single rotation.
+        let results = futures_util::future::join_all((0..8u64).map(|seq| {
+            let signer = Arc::clone(&signer);
+            async move {
+                sign_event_with_retry(&signer, || {
+                    encode_event_checked(
+                        "ping",
+                        &json!({ "seq": seq }),
+                        DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+            }
+        }))
+        .await;
+
+        assert_eq!(
+            rotation_count.load(Ordering::Relaxed),
+            1,
+            "concurrent reactive failures must coalesce into a single BRC-103 rotation"
+        );
+        for (seq, res) in results.into_iter().enumerate() {
+            let signed = res.unwrap_or_else(|e| panic!("concurrent send {seq} failed: {e}"));
+            server_peer
+                .verify_general_message(signed)
+                .await
+                .unwrap_or_else(|e| panic!("server verification failed for {seq}: {e}"));
+        }
+
+        for pump in pumps {
+            pump.abort();
+        }
     }
 }
