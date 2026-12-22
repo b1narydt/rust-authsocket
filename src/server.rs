@@ -1764,13 +1764,23 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
                 // handshake; floods without sustained authenticated traffic
                 // still hit `max_handshakes` fail-closed.
                 let rotation_threshold = (conn.seen_nonce_cap / 4).max(1);
-                let earned_rotation_credit = conn.handshake_completed.load(Ordering::Acquire)
-                    && conn
+                let earned_rotation_credit = conn.handshake_completed.load(Ordering::Acquire) && {
+                    let mut current = conn
                         .verified_messages_since_handshake
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                            (count >= rotation_threshold).then_some(0)
-                        })
-                        .is_ok();
+                        .load(Ordering::Acquire);
+                    loop {
+                        if current < rotation_threshold {
+                            break false;
+                        }
+                        match conn
+                            .verified_messages_since_handshake
+                            .compare_exchange_weak(current, 0, Ordering::AcqRel, Ordering::Acquire)
+                        {
+                            Ok(_) => break true,
+                            Err(observed) => current = observed,
+                        }
+                    }
+                };
                 if !earned_rotation_credit {
                     let count = conn.handshakes.fetch_add(1, Ordering::Relaxed) + 1;
                     if count > conn.max_handshakes {
