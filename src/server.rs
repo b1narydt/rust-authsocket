@@ -900,12 +900,19 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         wallet: W,
         enforce_max_total: bool,
     ) -> Option<ConnectionId> {
-        let generation = self
-            .connection_generation
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .expect("authsocket connection generation exhausted");
+        let generation = loop {
+            let current = self.connection_generation.load(Ordering::Relaxed);
+            let next = current
+                .checked_add(1)
+                .expect("authsocket connection generation exhausted");
+            if self
+                .connection_generation
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break current;
+            }
+        };
         let id = ConnectionId {
             socket_id: socket_id.clone(),
             generation,
