@@ -1,6 +1,6 @@
 [package]
 name = "authsocket"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "BRC-103 mutually-authenticated Socket.IO for Rust — a faithful port of the TS @bsv authsocket / authsocket-client, sharing one wire contract across a socketioxide server and a rust_socketio client. Every application event (incl. room broadcasts) is signed and verified through a bsv-sdk BRC-103 Peer."
 license = "MIT OR Apache-2.0"
@@ -19,9 +19,7 @@ client = ["dep:rust_socketio", "dep:url"]
 
 [dependencies]
 # BRC-103 auth engine (Peer, Transport, AuthMessage) — we wrap, never reimplement.
-# Resolved via `[patch.crates-io]` below until the matching `bsv-sdk` release is
-# published; using a second SDK source would split WalletInterface/Peer types in consumers.
-bsv-sdk = { version = "0.8.0", features = ["network"] }
+bsv-sdk = { version = "0.8.1", features = ["network"] }
 
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
 async-trait = "0.1"
@@ -49,8 +47,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # socketioxide; already in the graph.
 socketioxide-core = "0.15"
 socketioxide-parser-common = "0.15"
-
-# ATLAS #12: the certificate-less admission path needs the SDK to hand an empty
-# proof batch to a configured authorizer (b1narydt/bsv-rust-sdk#56).
-[patch.crates-io]
-bsv-sdk = { git = "https://github.com/b1narydt/bsv-rust-sdk", rev = "ba61a7f603ead1a6dfbf3b370c0741301e09ccab" }

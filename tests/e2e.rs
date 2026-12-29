@@ -309,7 +309,7 @@ async fn membership_certificate(
         )
         .await
         .expect("create verifier keyring");
-    VerifiableCertificate::new(master.certificate, keyring)
+    VerifiableCertificate::new(master.certificate.clone(), keyring)
 }
 
 /// Deterministic stand-in for the consumer's network-backed revocation query.

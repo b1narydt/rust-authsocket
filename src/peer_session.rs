@@ -414,12 +414,26 @@ impl<W: WalletInterface + 'static> PeerHandle<W> {
         certificates: Vec<VerifiableCertificate>,
     ) -> Result<(), AuthError> {
         let _guard = self.certificate_io.lock().await;
-        // Use the same active-session lookup as SDK verification/signing paths.
-        // The discarded message refreshes session activity and proves that the
-        // following SDK call cannot take its missing-session handshake fallback.
-        self.peer
+        // Prefer the TTL-honoring active-session check when already authenticated;
+        // on a responder session in bsv-sdk 0.8.1+ answering `requestedCertificates`
+        // from an `InitialRequest`, `is_authenticated` is still `false` while
+        // `!peer_nonce.is_empty()`. Either way, fail closed with `SessionNotFound`
+        // if no matching session exists so `send_certificate_response` never
+        // initiates a handshake.
+        if let Err(err) = self
+            .peer
             .create_general_message(identity_key, Vec::new())
-            .await?;
+            .await
+        {
+            let has_responder_session = self
+                .peer
+                .session_by_identifier(identity_key)
+                .await
+                .is_some_and(|s| !s.is_authenticated && !s.peer_nonce.is_empty());
+            if !has_responder_session {
+                return Err(err);
+            }
+        }
         self.peer
             .send_certificate_response(identity_key, certificates)
             .await?;
@@ -588,10 +602,10 @@ mod tests {
             sessions.mark_message_seen("connection-session", "n-0", 10),
             MarkSeen::Replay
         );
-        // 5th distinct nonce evicts n-0 under the bounded cap of 4 (pinned FIFO SDK).
+        // 5th distinct nonce hits the bounded cap of 4 and fails closed (bsv-sdk 0.8.1+).
         assert_eq!(
             sessions.mark_message_seen("connection-session", "n-4", 11),
-            MarkSeen::Fresh
+            MarkSeen::CapExceeded
         );
         assert_eq!(
             sessions.mark_message_seen("connection-session", "n-3", 12),

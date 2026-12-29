@@ -2625,11 +2625,23 @@ impl<W: WalletInterface + 'static> AuthSocketServer<W> {
         let Some(session_nonce) = message.initial_nonce.as_deref() else {
             return false;
         };
+        // In bsv-sdk 0.8.1+, responder sessions start with `is_authenticated = false`
+        // until the client's first signed frame (`certificateResponse` or `general`)
+        // promotes them, so `session_peer_identity_for` returns `None` at `InitialResponse`
+        // emit time. Bind to the active responder session (`!peer_nonce.is_empty()`)
+        // via `session_by_identifier`; cryptographic proof still happens when the
+        // client's signed follow-up arrives.
         if let Some(identity_key) = conn
             .handle
             .peer()
-            .session_peer_identity_for(session_nonce)
+            .session_by_identifier(session_nonce)
             .await
+            .filter(|s| {
+                s.session_nonce == session_nonce
+                    && (s.is_authenticated || !s.peer_nonce.is_empty())
+                    && !s.peer_identity_key.is_empty()
+            })
+            .map(|s| s.peer_identity_key)
         {
             return Self::record_session_peer_identity(conn, identity_key);
         }
@@ -3878,7 +3890,7 @@ mod tests {
             )
             .await
             .expect("create verifier keyring");
-        VerifiableCertificate::new(master.certificate, keyring)
+        VerifiableCertificate::new(master.certificate.clone(), keyring)
     }
 
     async fn send_certificates(
